@@ -1,0 +1,471 @@
+package fs
+
+import (
+	"fmt"
+	"strings"
+
+	"mergexfs/internal/btree"
+)
+
+// resolve 解析路径，支持 "." 与 ".."（用目录栈维护）。
+func (tx *Txn) resolve(path string) (*Inode, error) {
+	stack := []uint64{1}
+	for _, seg := range splitPath(path) {
+		if seg == ".." {
+			if len(stack) > 1 {
+				stack = stack[:len(stack)-1]
+			}
+			continue
+		}
+		dir := stack[len(stack)-1]
+		din, err := tx.getInode(dir)
+		if err != nil {
+			return nil, err
+		}
+		if !din.IsDir() {
+			return nil, fmt.Errorf("%w: %s", ErrNotDir, path)
+		}
+		child, err := tx.lookup(dir, seg)
+		if err != nil {
+			return nil, err
+		}
+		stack = append(stack, child.Ino)
+	}
+	return tx.getInode(stack[len(stack)-1])
+}
+
+func (tx *Txn) createFile(path string, mode uint32, uid, gid uint32) (*Inode, error) {
+	pin, name, err := tx.resolveParent(path)
+	if err != nil {
+		return nil, err
+	}
+	in, err := tx.newInode(mode, uid, gid)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.addDirent(pin.Ino, DirEntry{Name: name, Ino: in.Ino, Type: in.Type()}); err != nil {
+		return nil, err
+	}
+	pin.Mtime, pin.Ctime = now(), now()
+	if err := tx.putInode(pin); err != nil {
+		return nil, err
+	}
+	return in, nil
+}
+
+// ---- 对外目录操作 ----
+
+// Mkdir 创建目录。
+func (fs *FS) Mkdir(path string, mode uint32) error {
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	if mode == 0 {
+		mode = 0o755
+	}
+	pin, name, err := tx.resolveParent(path)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.lookup(pin.Ino, name); err == nil {
+		return ErrExists
+	}
+	in, err := tx.newInode(0o040000|mode, 0, 0)
+	if err != nil {
+		return err
+	}
+	if err := tx.addDirent(pin.Ino, DirEntry{Name: name, Ino: in.Ino, Type: TypeDir}); err != nil {
+		return err
+	}
+	pin.Nlink++
+	pin.Mtime, pin.Ctime = now(), now()
+	if err := tx.putInode(pin); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Create 创建（或截断）普通文件。
+func (fs *FS) Create(path string, mode uint32) error {
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	if mode == 0 {
+		mode = 0o644
+	}
+	in, err := tx.resolve(path)
+	if err == nil {
+		if in.IsDir() {
+			return ErrIsDir
+		}
+		return tx.Truncate(in, 0)
+	}
+	if err != ErrNotFound {
+		return err
+	}
+	if _, err := tx.createFile(path, 0o100000|mode, 0, 0); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Remove 删除文件或空目录。
+func (fs *FS) Remove(path string) error {
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	pin, name, err := tx.resolveParent(path)
+	if err != nil {
+		return err
+	}
+	in, err := tx.lookup(pin.Ino, name)
+	if err != nil {
+		return err
+	}
+	if in.IsDir() {
+		ents, err := tx.getDirents(in.Ino)
+		if err != nil {
+			return err
+		}
+		if len(ents) > 0 {
+			return ErrNotEmpty
+		}
+		pin.Nlink--
+	}
+	if err := tx.removeDirent(pin.Ino, name); err != nil {
+		return err
+	}
+	if err := tx.deleteInode(in); err != nil {
+		return err
+	}
+	pin.Mtime, pin.Ctime = now(), now()
+	if err := tx.putInode(pin); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// deleteInode 删除 inode 及其数据/链接内容。
+func (tx *Txn) deleteInode(in *Inode) error {
+	fs := tx.fs
+	if in.Nlink > 1 {
+		in.Nlink--
+		in.Ctime = now()
+		return tx.putInode(in)
+	}
+	lo := btree.MakeKey(btree.TExtent, in.Ino, 0)
+	hi := prefixEnd(btree.TExtent, in.Ino)
+	var keys []btree.Key
+	if err := fs.tree.Scan(lo, &hi, func(k btree.Key, _ []byte) bool {
+		keys = append(keys, k)
+		return true
+	}); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if _, err := fs.tree.Delete(k); err != nil {
+			return err
+		}
+	}
+	if _, err := fs.tree.Delete(btreeSymlinkKey(in.Ino)); err != nil {
+		return err
+	}
+	_, err := fs.tree.Delete(btreeInodeKey(in.Ino))
+	return err
+}
+
+// Rename 重命名/移动。
+func (fs *FS) Rename(oldPath, newPath string) error {
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	opin, oname, err := tx.resolveParent(oldPath)
+	if err != nil {
+		return err
+	}
+	in, err := tx.lookup(opin.Ino, oname)
+	if err != nil {
+		return err
+	}
+	npin, nname, err := tx.resolveParent(newPath)
+	if err != nil {
+		return err
+	}
+	if opin.Ino == npin.Ino && oname == nname {
+		return tx.Commit()
+	}
+	// 目标已存在则覆盖（目录必须为空）
+	if old, err := tx.lookup(npin.Ino, nname); err == nil {
+		if old.IsDir() {
+			ents, err := tx.getDirents(old.Ino)
+			if err != nil {
+				return err
+			}
+			if len(ents) > 0 {
+				return ErrNotEmpty
+			}
+			npin.Nlink--
+		}
+		if err := tx.deleteInode(old); err != nil {
+			return err
+		}
+		// 目标目录项必须一并删掉，否则 addDirent 会撞到同名旧项
+		// （旧项指向已被回收的 inode，留着就是一条死链接）。
+		if err := tx.removeDirent(npin.Ino, nname); err != nil {
+			return err
+		}
+	} else if err != ErrNotFound {
+		return err
+	}
+	if err := tx.removeDirent(opin.Ino, oname); err != nil {
+		return err
+	}
+	if err := tx.addDirent(npin.Ino, DirEntry{Name: nname, Ino: in.Ino, Type: in.Type()}); err != nil {
+		return err
+	}
+	// 目录移动需要维护父目录链接数
+	if in.IsDir() && opin.Ino != npin.Ino {
+		opin.Nlink--
+		npin.Nlink++
+	}
+	in.Ctime = now()
+	if err := tx.putInode(in); err != nil {
+		return err
+	}
+	opin.Mtime, opin.Ctime = now(), now()
+	if err := tx.putInode(opin); err != nil {
+		return err
+	}
+	if npin.Ino != opin.Ino {
+		npin.Mtime, npin.Ctime = now(), now()
+		if err := tx.putInode(npin); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// Link 创建硬链接。
+func (fs *FS) Link(oldPath, newPath string) error {
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	in, err := tx.resolve(oldPath)
+	if err != nil {
+		return err
+	}
+	if in.IsDir() {
+		return fmt.Errorf("%w: 不允许目录硬链接", ErrInvalid)
+	}
+	pin, name, err := tx.resolveParent(newPath)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.lookup(pin.Ino, name); err == nil {
+		return ErrExists
+	}
+	if err := tx.addDirent(pin.Ino, DirEntry{Name: name, Ino: in.Ino, Type: in.Type()}); err != nil {
+		return err
+	}
+	in.Nlink++
+	in.Ctime = now()
+	if err := tx.putInode(in); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Symlink 创建符号链接。
+func (fs *FS) Symlink(target, linkPath string) error {
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	pin, name, err := tx.resolveParent(linkPath)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.lookup(pin.Ino, name); err == nil {
+		return ErrExists
+	}
+	in, err := tx.newInode(0o120000|0o777, 0, 0)
+	if err != nil {
+		return err
+	}
+	if err := fs.tree.Put(btreeSymlinkKey(in.Ino), []byte(target)); err != nil {
+		return err
+	}
+	in.Size = uint64(len(target))
+	if err := tx.putInode(in); err != nil {
+		return err
+	}
+	if err := tx.addDirent(pin.Ino, DirEntry{Name: name, Ino: in.Ino, Type: TypeSymlink}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Chmod 修改权限。
+func (fs *FS) Chmod(path string, mode uint32) error {
+	return fs.updateInode(path, func(in *Inode) {
+		in.Mode = (in.Mode & 0o170000) | (mode & 0o7777)
+		in.Ctime = now()
+	})
+}
+
+// Chown 修改属主。
+func (fs *FS) Chown(path string, uid, gid uint32) error {
+	return fs.updateInode(path, func(in *Inode) {
+		in.UID, in.GID = uid, gid
+		in.Ctime = now()
+	})
+}
+
+// Utimens 更新时间戳（纳秒；传 0 表示不变）。
+func (fs *FS) Utimens(path string, atime, mtime int64) error {
+	return fs.updateInode(path, func(in *Inode) {
+		if atime != 0 {
+			in.Atime = atime
+		}
+		if mtime != 0 {
+			in.Mtime = mtime
+		}
+		in.Ctime = now()
+	})
+}
+
+func (fs *FS) updateInode(path string, fn func(*Inode)) error {
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	in, err := tx.resolve(path)
+	if err != nil {
+		return err
+	}
+	fn(in)
+	if err := tx.putInode(in); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// SetXattr / GetXattr / ListXattr / RemoveXattr
+func (fs *FS) SetXattr(path, name string, value []byte) error {
+	if name == "" {
+		return ErrInvalid
+	}
+	return fs.updateInode(path, func(in *Inode) {
+		for i := range in.Xattrs {
+			if in.Xattrs[i].Name == name {
+				in.Xattrs[i].Value = append([]byte(nil), value...)
+				return
+			}
+		}
+		in.Xattrs = append(in.Xattrs, Xattr{Name: name, Value: append([]byte(nil), value...)})
+	})
+}
+
+func (fs *FS) GetXattr(path, name string) ([]byte, error) {
+	in, err := fs.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	for _, x := range in.Xattrs {
+		if x.Name == name {
+			return x.Value, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
+func (fs *FS) RemoveXattr(path, name string) error {
+	return fs.updateInode(path, func(in *Inode) {
+		out := in.Xattrs[:0]
+		for _, x := range in.Xattrs {
+			if x.Name != name {
+				out = append(out, x)
+			}
+		}
+		in.Xattrs = out
+	})
+}
+
+// TruncatePath 按路径截断。
+func (fs *FS) TruncatePath(path string, size int64) error {
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	in, err := tx.resolve(path)
+	if err != nil {
+		return err
+	}
+	if err := tx.Truncate(in, size); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// MkdirAll 递归创建目录。
+func (fs *FS) MkdirAll(path string, mode uint32) error {
+	segs := splitPath(path)
+	cur := ""
+	for _, s := range segs {
+		cur += "/" + s
+		if _, err := fs.Stat(cur); err == nil {
+			continue
+		}
+		if err := fs.Mkdir(cur, mode); err != nil && err != ErrExists {
+			return err
+		}
+	}
+	return nil
+}
+
+// ListTree 递归列出（调试用）。
+func (fs *FS) ListTree(path string) ([]string, error) {
+	var out []string
+	var walk func(p string, depth int) error
+	walk = func(p string, depth int) error {
+		ents, err := fs.List(p)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			full := strings.TrimSuffix(p, "/") + "/" + e.Name
+			out = append(out, full)
+			if e.Type == TypeDir && depth < 32 {
+				if err := walk(full, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(path, 0); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

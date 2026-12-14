@@ -1,0 +1,4 @@
+/mxfs
+/mxfs-fuse
+/dist/
+*.mxfs

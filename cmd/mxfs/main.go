@@ -1,0 +1,920 @@
+// mxfs 是 MergeXFS 的命令行工具：格式化、读写、快照、体检、压测、挂载。
+package main
+
+import (
+	"crypto/rand"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"mergexfs/internal/disk"
+	"mergexfs/internal/fs"
+)
+
+const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
+
+用法:
+  mxfs mkfs <镜像> --size 64M [--pass 口令] [--no-compress] [--no-dedup] [--replicas 2] [--label 名称]
+  mxfs info <镜像>
+  mxfs ls   <镜像> [路径] [-l]
+  mxfs stat <镜像> <路径>
+  mxfs cat  <镜像> <路径>
+  mxfs put  <镜像> <本地文件> <目标路径>
+  mxfs get  <镜像> <路径> <本地文件>
+  mxfs mkdir <镜像> <路径> [-p]
+  mxfs rm   <镜像> <路径> [-r]
+  mxfs mv   <镜像> <旧路径> <新路径>
+  mxfs chmod <镜像> <路径> <八进制权限>
+  mxfs link <镜像> <已存在路径> <新路径>
+  mxfs symlink <镜像> <目标> <链接路径>
+  mxfs xattr-set <镜像> <路径> <属性名> <值>
+  mxfs xattr-get <镜像> <路径> <属性名>
+  mxfs extents <镜像> <路径>            # 打印数据块映射（诊断用）
+  mxfs df   <镜像>
+  mxfs fsck <镜像> [--repair]
+  mxfs gc   <镜像>
+  mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
+  mxfs grow <镜像> <新大小>
+  mxfs export <镜像> <本地目录>          # 把文件系统内容导出为普通目录（跨平台可访问）
+  mxfs import <镜像> <本地目录> <目标路径> # 把普通目录导入文件系统
+  mxfs bench <镜像> [--size 64M]
+  mxfs mount <镜像> <挂载点>              # 需要 -tags fuse 构建
+  mxfs version                            # 打印版本
+
+口令也可用环境变量 MXFS_PASS 提供。
+`
+
+// version 由构建脚本注入（-X main.version=...），源码直接运行时为 dev。
+var version = "dev"
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Print(usage)
+		os.Exit(2)
+	}
+	cmd := os.Args[1]
+	args := os.Args[2:]
+	var err error
+	switch cmd {
+	case "version", "-v", "--version":
+		fmt.Println("mxfs", version)
+		return
+	case "mkfs":
+		err = cmdMkfs(args)
+	case "info":
+		err = withFS(args, func(f *fs.FS, rest []string) error { return cmdInfo(f) })
+	case "ls":
+		err = withFS(args, cmdLs)
+	case "stat":
+		err = withFS(args, cmdStat)
+	case "cat":
+		err = withFS(args, cmdCat)
+	case "put":
+		err = withFS(args, cmdPut)
+	case "get":
+		err = withFS(args, cmdGet)
+	case "mkdir":
+		err = withFS(args, cmdMkdir)
+	case "rm":
+		err = withFS(args, cmdRm)
+	case "mv":
+		err = withFS(args, cmdMv)
+	case "chmod":
+		err = withFS(args, cmdChmod)
+	case "link":
+		err = withFS(args, cmdLink)
+	case "symlink":
+		err = withFS(args, cmdSymlink)
+	case "xattr-set":
+		err = withFS(args, cmdXattrSet)
+	case "xattr-get":
+		err = withFS(args, cmdXattrGet)
+	case "extents":
+		err = withFS(args, cmdExtents)
+	case "df":
+		err = withFS(args, cmdDf)
+	case "fsck":
+		err = withFS(args, cmdFsck)
+	case "gc":
+		err = withFS(args, cmdGc)
+	case "snap":
+		err = withFS(args, cmdSnap)
+	case "grow":
+		err = cmdGrow(args)
+	case "export":
+		err = withFS(args, cmdExport)
+	case "import":
+		err = withFS(args, cmdImport)
+	case "bench":
+		err = withFS(args, cmdBench)
+	case "mount":
+		err = cmdMount(args)
+	case "help", "-h", "--help":
+		fmt.Print(usage)
+	default:
+		err = fmt.Errorf("未知命令: %s", cmd)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func parseSize(s string) (int64, error) {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "K"), strings.HasSuffix(s, "KB"):
+		mult = 1 << 10
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "K")
+	case strings.HasSuffix(s, "M"), strings.HasSuffix(s, "MB"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "M")
+	case strings.HasSuffix(s, "G"), strings.HasSuffix(s, "GB"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "G")
+	case strings.HasSuffix(s, "T"), strings.HasSuffix(s, "TB"):
+		mult = 1 << 40
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "T")
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, fmt.Errorf("无法解析大小 %q", s)
+	}
+	b := int64(v * float64(mult))
+	if b%disk.BlockSize != 0 {
+		b = (b/disk.BlockSize + 1) * disk.BlockSize
+	}
+	return b, nil
+}
+
+// splitArgs 把参数分成 flags 与位置参数，兼容 "mxfs mkfs img --size 64M" 写法。
+func splitArgs(args []string) (flags, pos []string) {
+	valueFlags := map[string]bool{
+		"--size": true, "--pass": true, "--replicas": true, "--label": true,
+		"-size": true, "-pass": true, "-replicas": true, "-label": true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") && a != "-" {
+			flags = append(flags, a)
+			if valueFlags[a] && i+1 < len(args) {
+				flags = append(flags, args[i+1])
+				i++
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return
+}
+
+func cmdMkfs(args []string) error {
+	fl := flag.NewFlagSet("mkfs", flag.ExitOnError)
+	size := fl.String("size", "64M", "镜像大小，如 64M / 2G")
+	pass := fl.String("pass", os.Getenv("MXFS_PASS"), "加密口令（留空则不加密）")
+	noComp := fl.Bool("no-compress", false, "关闭透明压缩")
+	noDedup := fl.Bool("no-dedup", false, "关闭块级去重")
+	replicas := fl.Int("replicas", 1, "数据副本数（1 或 2，2 支持自愈）")
+	label := fl.String("label", "", "卷标")
+	force := fl.Bool("f", false, "覆盖已存在的镜像")
+	flags, pos := splitArgs(args)
+	fl.Parse(append(flags, pos...))
+	if fl.NArg() < 1 {
+		return fmt.Errorf("用法: mxfs mkfs <镜像> --size 64M")
+	}
+	path := fl.Arg(0)
+	bytes, err := parseSize(*size)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); err == nil && !*force {
+		return fmt.Errorf("%s 已存在（加 -f 覆盖）", path)
+	}
+	nblk := uint64(bytes) / disk.BlockSize
+	if err := disk.CreateFile(path, nblk); err != nil {
+		return err
+	}
+	dev, err := disk.OpenFile(path, nil, nblk)
+	if err != nil {
+		return err
+	}
+	defer dev.Close()
+	f, err := fs.Format(dev, fs.FormatOptions{
+		SizeBlocks: nblk,
+		Passphrase: *pass,
+		Compress:   !*noComp,
+		Dedup:      !*noDedup,
+		Replicas:   *replicas,
+		Label:      *label,
+	})
+	if err != nil {
+		return err
+	}
+	sup := f.Super()
+	fmt.Printf("已创建 MergeXFS 卷: %s\n", path)
+	fmt.Printf("  大小     : %s (%d 块 × 4KiB)\n", humanBytes(int64(nblk)*disk.BlockSize), nblk)
+	fmt.Printf("  特性     : 压缩=%v 去重=%v 副本=%d 加密=%v\n", sup.Flags&fs.FlagCompress != 0,
+		sup.Flags&fs.FlagDedup != 0, *replicas, sup.Encrypted())
+	fmt.Printf("  UUID     : %x\n", sup.UUID[:8])
+	return f.Close()
+}
+
+// withFS 打开镜像、执行子命令、关闭。
+func withFS(args []string, fn func(f *fs.FS, rest []string) error) error {
+	fl := flag.NewFlagSet("mxfs", flag.ContinueOnError)
+	fl.SetOutput(io.Discard)
+	pass := fl.String("pass", os.Getenv("MXFS_PASS"), "")
+	ro := fl.Bool("ro", false, "")
+	if len(args) == 0 {
+		return fmt.Errorf("缺少镜像路径")
+	}
+	// 只解析镜像路径之前的全局参数
+	path := args[0]
+	if err := fl.Parse(args[1:]); err != nil {
+		// 子命令参数里有非法 flag 时，退回原样传递
+		_ = pass
+	}
+	dev, err := disk.OpenFile(path, nil, 0)
+	if err != nil {
+		return fmt.Errorf("打开镜像 %s: %w", path, err)
+	}
+	f, err := fs.Open(dev, fs.OpenOptions{Passphrase: *pass, ReadOnly: *ro})
+	if err != nil {
+		dev.Close()
+		return err
+	}
+	err = fn(f, fl.Args())
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+func cmdInfo(f *fs.FS) error {
+	sup := f.Super()
+	total, used, free := f.Statfs()
+	fmt.Printf("MergeXFS 卷信息\n")
+	fmt.Printf("  版本/代次 : v%d / gen %d\n", sup.Version, sup.Gen)
+	fmt.Printf("  卷标      : %s\n", strings.TrimRight(string(sup.Label[:]), "\x00"))
+	fmt.Printf("  UUID      : %x\n", sup.UUID)
+	fmt.Printf("  容量      : %s，已用 %s（%.1f%%），可用 %s\n",
+		humanBytes(int64(total)*disk.BlockSize), humanBytes(int64(used)*disk.BlockSize),
+		100*float64(used)/float64(total), humanBytes(int64(free)*disk.BlockSize))
+	fmt.Printf("  特性      : 压缩=%v 去重=%v 副本=%v 加密=%v\n",
+		sup.Flags&fs.FlagCompress != 0, sup.Flags&fs.FlagDedup != 0,
+		sup.Flags&fs.FlagReplicas != 0, sup.Encrypted())
+	fmt.Printf("  元数据    : 树高 %d\n", f.Tree().Depth())
+	if snaps, err := f.Snapshots(); err == nil {
+		fmt.Printf("  快照      : %d 个\n", len(snaps))
+		for _, s := range snaps {
+			fmt.Printf("    #%d %-16s gen=%d %s\n", s.ID, s.Name, s.Gen,
+				time.Unix(0, s.Time).Format("2006-01-02 15:04:05"))
+		}
+	}
+	if f.RawBytes > 0 {
+		fmt.Printf("  本次统计  : 读 %d 次 / 写 %d 次，去重命中 %d 次，压缩 %.2fx，副本修复 %d 次\n",
+			f.Reads, f.Writes, f.DedupHits, float64(f.RawBytes)/float64(maxu(f.CompressedBytes, 1)), f.ReplicaHeals)
+	}
+	return nil
+}
+
+func maxu(a, b uint64) uint64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// safeName 判断镜像中的目录项名能否安全落成本地文件名。
+func safeName(name string) bool {
+	if name == "" || name == "." || name == ".." || len(name) > 255 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] == '/' || name[i] == 0 {
+			return false
+		}
+	}
+	// Windows 上还有额外非法字符，跨平台导出时一并避开。
+	if runtime.GOOS == "windows" && strings.ContainsAny(name, `\:*?"<>|`) {
+		return false
+	}
+	return true
+}
+
+func humanBytes(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.2f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
+}
+
+func cmdLs(f *fs.FS, args []string) error {
+	long := false
+	var rest []string
+	for _, a := range args {
+		if a == "-l" || a == "--long" {
+			long = true
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	path := "/"
+	if len(rest) > 0 {
+		path = rest[0]
+	}
+	ents, err := f.List(path)
+	if err != nil {
+		return err
+	}
+	sort.Slice(ents, func(i, j int) bool { return ents[i].Name < ents[j].Name })
+	for _, e := range ents {
+		if long {
+			in, err := f.Stat(strings.TrimSuffix(path, "/") + "/" + e.Name)
+			if err != nil {
+				continue
+			}
+			fmt.Printf("%s %2d %-10d %-12s %s\n", modeString(in.Mode), in.Nlink, in.Size,
+				time.Unix(0, in.Mtime).Format("01-02 15:04"), e.Name)
+		} else {
+			fmt.Println(e.Name)
+		}
+	}
+	return nil
+}
+
+func modeString(m uint32) string {
+	t := "-"
+	switch m & 0o170000 {
+	case 0o040000:
+		t = "d"
+	case 0o120000:
+		t = "l"
+	}
+	var b strings.Builder
+	b.WriteString(t)
+	for i := 8; i >= 0; i-- {
+		if m&(1<<uint(i)) != 0 {
+			switch i % 3 {
+			case 2:
+				b.WriteByte('r')
+			case 1:
+				b.WriteByte('w')
+			default:
+				b.WriteByte('x')
+			}
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return b.String()
+}
+
+func cmdStat(f *fs.FS, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: mxfs stat <镜像> <路径>")
+	}
+	in, err := f.Stat(args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("路径: %s\n", args[0])
+	fmt.Printf("  inode    : %d\n 类型      : %s\n 权限      : %s (%o)\n",
+		in.Ino, typeName(in.Type()), modeString(in.Mode), in.Mode&0o7777)
+	fmt.Printf(" 大小      : %d 字节 (%s)\n 链接数    : %d\n", in.Size, humanBytes(int64(in.Size)), in.Nlink)
+	fmt.Printf(" 修改时间  : %s\n", time.Unix(0, in.Mtime).Format("2006-01-02 15:04:05.000"))
+	if len(in.Xattrs) > 0 {
+		fmt.Printf(" 扩展属性  :\n")
+		for _, x := range in.Xattrs {
+			fmt.Printf("   %s = %q\n", x.Name, x.Value)
+		}
+	}
+	if in.Type() == fs.TypeSymlink {
+		if t, err := f.Readlink(args[0]); err == nil {
+			fmt.Printf(" 链接目标  : %s\n", t)
+		}
+	}
+	return nil
+}
+
+func typeName(t uint8) string {
+	switch t {
+	case fs.TypeDir:
+		return "目录"
+	case fs.TypeSymlink:
+		return "符号链接"
+	default:
+		return "普通文件"
+	}
+}
+
+func cmdCat(f *fs.FS, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: mxfs cat <镜像> <路径>")
+	}
+	data, err := f.ReadAll(args[0])
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(data)
+	return err
+}
+
+func cmdPut(f *fs.FS, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("用法: mxfs put <镜像> <本地文件> <目标路径>")
+	}
+	local, target := args[0], args[1]
+	data, err := os.ReadFile(local)
+	if err != nil {
+		return err
+	}
+	start := time.Now()
+	if err := f.WriteFile(target, data); err != nil {
+		return err
+	}
+	d := time.Since(start)
+	fmt.Printf("已写入 %s (%s)，耗时 %s，%.2f MiB/s\n", target, humanBytes(int64(len(data))), d.Round(time.Millisecond),
+		float64(len(data))/(1<<20)/d.Seconds())
+	return nil
+}
+
+func cmdGet(f *fs.FS, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("用法: mxfs get <镜像> <路径> <本地文件>")
+	}
+	data, err := f.ReadAll(args[0])
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(args[1], data, 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("已导出 %s -> %s (%s)\n", args[0], args[1], humanBytes(int64(len(data))))
+	return nil
+}
+
+func cmdMkdir(f *fs.FS, args []string) error {
+	p := false
+	var rest []string
+	for _, a := range args {
+		if a == "-p" {
+			p = true
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	if len(rest) < 1 {
+		return fmt.Errorf("用法: mxfs mkdir <镜像> <路径> [-p]")
+	}
+	if p {
+		return f.MkdirAll(rest[0], 0o755)
+	}
+	return f.Mkdir(rest[0], 0o755)
+}
+
+func cmdRm(f *fs.FS, args []string) error {
+	recursive := false
+	var rest []string
+	for _, a := range args {
+		if a == "-r" || a == "-rf" {
+			recursive = true
+		} else {
+			rest = append(rest, a)
+		}
+	}
+	if len(rest) < 1 {
+		return fmt.Errorf("用法: mxfs rm <镜像> <路径> [-r]")
+	}
+	if !recursive {
+		return f.Remove(rest[0])
+	}
+	// 递归删除：先深后浅
+	paths, err := f.ListTree(rest[0])
+	if err != nil {
+		return err
+	}
+	in, err := f.Stat(rest[0])
+	if err != nil {
+		return err
+	}
+	if !in.IsDir() {
+		return f.Remove(rest[0])
+	}
+	sort.Slice(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
+	for _, p := range paths {
+		if err := f.Remove(p); err != nil && err != fs.ErrNotFound {
+			return err
+		}
+	}
+	return f.Remove(rest[0])
+}
+
+func cmdMv(f *fs.FS, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("用法: mxfs mv <镜像> <旧> <新>")
+	}
+	return f.Rename(args[0], args[1])
+}
+
+func cmdChmod(f *fs.FS, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("用法: mxfs chmod <镜像> <路径> <八进制>")
+	}
+	v, err := strconv.ParseUint(args[1], 8, 32)
+	if err != nil {
+		return fmt.Errorf("权限必须是八进制，如 644")
+	}
+	return f.Chmod(args[0], uint32(v))
+}
+
+func cmdLink(f *fs.FS, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("用法: mxfs link <镜像> <已存在> <新路径>")
+	}
+	return f.Link(args[0], args[1])
+}
+
+func cmdSymlink(f *fs.FS, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("用法: mxfs symlink <镜像> <目标> <链接>")
+	}
+	return f.Symlink(args[0], args[1])
+}
+
+func cmdXattrSet(f *fs.FS, args []string) error {
+	if len(args) < 3 {
+		return fmt.Errorf("用法: mxfs xattr-set <镜像> <路径> <名> <值>")
+	}
+	return f.SetXattr(args[0], args[1], []byte(args[2]))
+}
+
+func cmdXattrGet(f *fs.FS, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("用法: mxfs xattr-get <镜像> <路径> <名>")
+	}
+	v, err := f.GetXattr(args[0], args[1])
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s\n", v)
+	return nil
+}
+
+func cmdExtents(f *fs.FS, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: mxfs extents <镜像> <路径>")
+	}
+	in, err := f.Stat(args[0])
+	if err != nil {
+		return err
+	}
+	tx := f.BeginRead()
+	defer tx.Abort()
+	n := (in.Size + 4047) / 4048
+	for i := uint64(0); i < n; i++ {
+		e, ok, err := tx.ExtentAt(in.Ino, i)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			fmt.Printf("  chunk %-6d 空洞\n", i)
+			continue
+		}
+		fmt.Printf("  chunk %-6d 物理块 %d(副本%d) 压缩=%d 原始=%d 存储=%d\n", i, e.Phys[0], e.Nrep, e.Comp, e.RawLen, e.StoredLen)
+	}
+	return nil
+}
+
+func cmdDf(f *fs.FS, args []string) error {
+	total, used, free := f.Statfs()
+	fmt.Printf("%-14s %12s %12s %12s %6s\n", "设备", "总容量", "已用", "可用", "使用率")
+	fmt.Printf("%-14s %12s %12s %12s %5.1f%%\n", "mergexfs",
+		humanBytes(int64(total)*disk.BlockSize), humanBytes(int64(used)*disk.BlockSize),
+		humanBytes(int64(free)*disk.BlockSize), 100*float64(used)/float64(total))
+	return nil
+}
+
+func cmdFsck(f *fs.FS, args []string) error {
+	repair := false
+	for _, a := range args {
+		if a == "--repair" {
+			repair = true
+		}
+	}
+	rep, err := f.Fsck(repair)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("MergeXFS 体检报告 (gen %d)\n", rep.Gen)
+	fmt.Printf("  树高 %d，键 %d 个：inode %d（目录 %d，符号链接 %d），extent %d，数据块校验 %d，快照 %d\n",
+		rep.Depth, rep.Keys, rep.Inodes, rep.Dirs, rep.Symlinks, rep.Extents, rep.DataBlocks, rep.Snapshots)
+	if rep.Repaired > 0 {
+		fmt.Printf("  已修复项: %d\n", rep.Repaired)
+	}
+	if rep.OK() {
+		fmt.Printf("  结果: 健康，未发现错误\n")
+		return nil
+	}
+	fmt.Printf("  发现 %d 个问题:\n", len(rep.Errors))
+	for i, e := range rep.Errors {
+		if i >= 50 {
+			fmt.Printf("    ... 其余 %d 项省略\n", len(rep.Errors)-50)
+			break
+		}
+		fmt.Printf("    - %s\n", e)
+	}
+	return fmt.Errorf("体检发现 %d 个问题", len(rep.Errors))
+}
+
+func cmdGc(f *fs.FS, args []string) error {
+	_, usedBefore, _ := f.Statfs()
+	freed, err := f.GC()
+	if err != nil {
+		return err
+	}
+	_, usedAfter, _ := f.Statfs()
+	fmt.Printf("GC 完成：回收 %d 块 (%s)，已用 %s -> %s\n", freed,
+		humanBytes(int64(freed)*disk.BlockSize), humanBytes(int64(usedBefore)*disk.BlockSize),
+		humanBytes(int64(usedAfter)*disk.BlockSize))
+	return nil
+}
+
+func cmdSnap(f *fs.FS, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: mxfs snap <镜像> create|list|rm|rollback")
+	}
+	switch args[0] {
+	case "create":
+		name := ""
+		if len(args) > 1 {
+			name = args[1]
+		}
+		s, err := f.Snapshot(name)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("已创建快照 #%d %q (gen %d)\n", s.ID, s.Name, s.Gen)
+		return nil
+	case "list":
+		snaps, err := f.Snapshots()
+		if err != nil {
+			return err
+		}
+		if len(snaps) == 0 {
+			fmt.Println("（没有快照）")
+			return nil
+		}
+		for _, s := range snaps {
+			fmt.Printf("#%-3d %-16s gen=%-6d %s\n", s.ID, s.Name, s.Gen,
+				time.Unix(0, s.Time).Format("2006-01-02 15:04:05"))
+		}
+		return nil
+	case "rm":
+		if len(args) < 2 {
+			return fmt.Errorf("用法: mxfs snap rm <id>")
+		}
+		id, _ := strconv.ParseUint(args[1], 10, 64)
+		return f.DeleteSnapshot(id)
+	case "rollback":
+		if len(args) < 2 {
+			return fmt.Errorf("用法: mxfs snap rollback <id>")
+		}
+		id, _ := strconv.ParseUint(args[1], 10, 64)
+		if err := f.Rollback(id); err != nil {
+			return err
+		}
+		fmt.Printf("已回滚到快照 #%d\n", id)
+		return nil
+	}
+	return fmt.Errorf("未知子命令 %q", args[0])
+}
+
+func cmdGrow(args []string) error {
+	fl := flag.NewFlagSet("grow", flag.ContinueOnError)
+	pass := fl.String("pass", os.Getenv("MXFS_PASS"), "")
+	fl.Parse(args)
+	rest := fl.Args()
+	if len(rest) < 2 {
+		return fmt.Errorf("用法: mxfs grow <镜像> <新大小>")
+	}
+	path := rest[0]
+	bytes, err := parseSize(rest[1])
+	if err != nil {
+		return err
+	}
+	nblk := uint64(bytes) / disk.BlockSize
+	dev, err := disk.OpenFile(path, nil, 0)
+	if err != nil {
+		return err
+	}
+	if nblk > dev.NumBlocks() {
+		if err := dev.Grow(nblk); err != nil {
+			return err
+		}
+	}
+	f, err := fs.Open(dev, fs.OpenOptions{Passphrase: *pass})
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Grow(nblk); err != nil {
+		return err
+	}
+	fmt.Printf("已扩容到 %s\n", humanBytes(int64(nblk)*disk.BlockSize))
+	return nil
+}
+
+func cmdExport(f *fs.FS, args []string) error {
+	if len(args) < 1 {
+		return fmt.Errorf("用法: mxfs export <镜像> <本地目录>")
+	}
+	dst := args[0]
+	var walk func(path, local string) error
+	walk = func(path, local string) error {
+		if err := os.MkdirAll(local, 0o755); err != nil {
+			return err
+		}
+		ents, err := f.List(path)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			// 防御性检查：镜像可能是第三方构造的，若塞入 ".." 或含路径分隔符的名字，
+			// 直接 Join 会把内容写到目标目录之外，这里一律跳过并告警。
+			if !safeName(e.Name) {
+				fmt.Fprintf(os.Stderr, "警告: 跳过非法文件名 %q\n", e.Name)
+				continue
+			}
+			fp := strings.TrimSuffix(path, "/") + "/" + e.Name
+			lp := filepath.Join(local, e.Name)
+			in, err := f.Stat(fp)
+			if err != nil {
+				return err
+			}
+			switch e.Type {
+			case fs.TypeDir:
+				if err := walk(fp, lp); err != nil {
+					return err
+				}
+			case fs.TypeSymlink:
+				t, _ := f.Readlink(fp)
+				os.Remove(lp)
+				if err := os.Symlink(t, lp); err != nil {
+					fmt.Fprintf(os.Stderr, "警告: 创建符号链接失败 %s: %v\n", lp, err)
+				}
+			default:
+				data, err := f.ReadAll(fp)
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(lp, data, os.FileMode(in.Mode&0o777)); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	start := time.Now()
+	if err := walk("/", dst); err != nil {
+		return err
+	}
+	fmt.Printf("已导出到 %s，耗时 %s\n", dst, time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+func cmdImport(f *fs.FS, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("用法: mxfs import <镜像> <本地目录> <目标路径>")
+	}
+	src, dst := args[0], args[1]
+	count, bytesTotal := 0, int64(0)
+	err := filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		if rel == "." {
+			return f.MkdirAll(dst, 0o755)
+		}
+		target := strings.TrimSuffix(dst, "/") + "/" + filepath.ToSlash(rel)
+		if info.IsDir() {
+			return f.MkdirAll(target, uint32(info.Mode().Perm()))
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			link, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return f.Symlink(link, target)
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if err := f.WriteFile(target, data); err != nil {
+			return err
+		}
+		count++
+		bytesTotal += int64(len(data))
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("已导入 %d 个文件 (%s) 到 %s\n", count, humanBytes(bytesTotal), dst)
+	return nil
+}
+
+func cmdBench(f *fs.FS, args []string) error {
+	sizeStr := "64M"
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--size" && i+1 < len(args) {
+			sizeStr = args[i+1]
+		}
+	}
+	total, err := parseSize(sizeStr)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("写入性能测试：%s\n", humanBytes(total))
+	for _, chunk := range []int{4 << 10, 64 << 10, 1 << 20} {
+		data := make([]byte, chunk)
+		rand.Read(data)
+		start := time.Now()
+		written := int64(0)
+		if err := f.Create("/bench.bin", 0o644); err != nil {
+			return err
+		}
+		st, err := f.Stat("/bench.bin")
+		if err != nil {
+			return err
+		}
+		tx := f.Begin()
+		in, err := tx.Inode(st.Ino)
+		if err != nil {
+			tx.Abort()
+			return err
+		}
+		for written < total {
+			if _, err := tx.WriteAt(in, written, data); err != nil {
+				tx.Abort()
+				return err
+			}
+			written += int64(chunk)
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		d := time.Since(start)
+		fmt.Printf("  块 %-6s 写入 %7.2f MiB/s（%s）\n", humanBytes(int64(chunk)),
+			float64(written)/(1<<20)/d.Seconds(), d.Round(time.Millisecond))
+		start = time.Now()
+		var got int
+		txr := f.BeginRead()
+		in2, err := txr.Inode(st.Ino)
+		if err != nil {
+			txr.Abort()
+			return err
+		}
+		buf := make([]byte, chunk)
+		for off := int64(0); ; {
+			n, err := txr.ReadAt(in2, off, buf)
+			got += n
+			off += int64(n)
+			if err != nil || n == 0 {
+				break
+			}
+		}
+		txr.Abort()
+		d = time.Since(start)
+		fmt.Printf("  块 %-6s 读取 %7.2f MiB/s（%d 字节）\n", humanBytes(int64(chunk)),
+			float64(got)/(1<<20)/d.Seconds(), got)
+		if err := f.Remove("/bench.bin"); err != nil {
+			return err
+		}
+		if _, err := f.GC(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// openImage 以明文 sealer 打开镜像；加密卷由 fs.Open 内部替换 sealer。
+func openImage(path string) (*disk.Device, error) {
+	return disk.OpenFile(path, nil, 0)
+}

@@ -1,0 +1,412 @@
+package fs
+
+import (
+	"bytes"
+	"compress/flate"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"sync"
+
+	"mergexfs/internal/btree"
+	"mergexfs/internal/disk"
+)
+
+// 压缩算法
+const (
+	CompNone    uint8 = 0
+	CompDeflate uint8 = 1
+)
+
+// extent 是一条数据块描述符，对应一个 ChunkSize 的文件区间。
+type extent struct {
+	RawLen    uint32
+	StoredLen uint32
+	Comp      uint8
+	Nrep      uint8
+	Phys      [2]uint64
+}
+
+func (e *extent) encode() []byte {
+	buf := make([]byte, 28)
+	binary.BigEndian.PutUint32(buf[0:4], e.RawLen)
+	binary.BigEndian.PutUint32(buf[4:8], e.StoredLen)
+	buf[8] = e.Comp
+	buf[9] = e.Nrep
+	binary.BigEndian.PutUint16(buf[10:12], 0)
+	binary.BigEndian.PutUint64(buf[12:20], e.Phys[0])
+	binary.BigEndian.PutUint64(buf[20:28], e.Phys[1])
+	return buf
+}
+
+func decodeExtent(buf []byte) (*extent, error) {
+	if len(buf) < 28 {
+		return nil, ErrCorrupt
+	}
+	return &extent{
+		RawLen:    binary.BigEndian.Uint32(buf[0:4]),
+		StoredLen: binary.BigEndian.Uint32(buf[4:8]),
+		Comp:      buf[8],
+		Nrep:      buf[9],
+		Phys:      [2]uint64{binary.BigEndian.Uint64(buf[12:20]), binary.BigEndian.Uint64(buf[20:28])},
+	}, nil
+}
+
+func (fs *FS) compressEnabled() bool { return fs.sup.Flags&FlagCompress != 0 }
+func (fs *FS) dedupEnabled() bool    { return fs.sup.Flags&FlagDedup != 0 }
+func (fs *FS) replicas() int {
+	if fs.sup.Flags&FlagReplicas != 0 {
+		return 2
+	}
+	return 1
+}
+
+// getExtent 读取某块的描述符。
+func (tx *Txn) getExtent(ino, chunk uint64) (*extent, bool, error) {
+	v, ok, err := tx.fs.tree.Get(btreeExtentKey(ino, chunk))
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	e, err := decodeExtent(v)
+	return e, true, err
+}
+
+// flate 的 Writer/Reader 结构体很大（数百 KB），必须复用，否则每个 4KiB 块
+// 都要清零一次大对象，写吞吐会掉到个位数 MiB/s。
+var (
+	flateWriterPool = sync.Pool{New: func() any {
+		w, _ := flate.NewWriter(io.Discard, 1)
+		return w
+	}}
+	flateReaderPool = sync.Pool{New: func() any {
+		return flate.NewReader(bytes.NewReader(nil))
+	}}
+)
+
+func compressChunk(raw []byte) ([]byte, bool) {
+	var buf bytes.Buffer
+	buf.Grow(len(raw)/2 + 64)
+	w := flateWriterPool.Get().(*flate.Writer)
+	w.Reset(&buf)
+	_, err := w.Write(raw)
+	if cerr := w.Close(); err == nil {
+		err = cerr
+	}
+	flateWriterPool.Put(w)
+	if err != nil {
+		return nil, false
+	}
+	if buf.Len() >= len(raw)-16 {
+		return nil, false
+	}
+	return buf.Bytes(), true
+}
+
+// sameStoredBytes 校验去重候选块里存的确实是同一份数据。
+// 只信索引是不够的：索引可能指向一个已被回收、又被重新分配成树节点的块
+// （重新打开卷时位图会重建，而索引要等 GC 才剪枝），那时长度全对、内容全错。
+func (fs *FS) sameStoredBytes(e *extent, stored []byte) bool {
+	if e.StoredLen > disk.PayloadSize || int(e.StoredLen) > len(stored) {
+		return false
+	}
+	buf := make([]byte, disk.PayloadSize)
+	if err := fs.dev.ReadBlock(e.Phys[0], buf); err != nil {
+		return false
+	}
+	return bytes.Equal(buf[:e.StoredLen], stored[:e.StoredLen])
+}
+
+// writeChunk 写入一个完整 chunk（长度必须为 ChunkSize）。
+func (tx *Txn) writeChunk(ino, chunk uint64, raw []byte) error {
+	fs := tx.fs
+	if len(raw) != ChunkSize {
+		return fmt.Errorf("内部错误：chunk 长度 %d", len(raw))
+	}
+	stored := raw
+	comp := CompNone
+	if fs.compressEnabled() {
+		if c, ok := compressChunk(raw); ok {
+			stored = c
+			comp = CompDeflate
+		}
+	}
+	e := &extent{RawLen: uint32(len(raw)), StoredLen: uint32(len(stored)), Comp: comp, Nrep: uint8(fs.replicas())}
+
+	// 去重：同内容只存一份
+	if fs.dedupEnabled() {
+		h1, h2 := hashBytes(raw)
+		if v, ok, err := fs.tree.Get(btreeDedupKey(h1, h2)); err == nil && ok {
+			if old, err := decodeExtent(v); err == nil && old.RawLen == uint32(len(raw)) &&
+				old.StoredLen == uint32(len(stored)) && old.Comp == comp &&
+				old.Nrep == e.Nrep && fs.used.test(old.Phys[0]) &&
+				fs.sameStoredBytes(old, stored) {
+				fs.DedupHits++
+				return fs.tree.Put(btreeExtentKey(ino, chunk), v)
+			}
+		}
+	}
+
+	buf := make([]byte, disk.PayloadSize)
+	copy(buf, stored)
+	for i := 0; i < int(e.Nrep); i++ {
+		b, err := fs.allocBlock()
+		if err != nil {
+			return err
+		}
+		if err := fs.dev.WriteBlock(b, buf); err != nil {
+			return err
+		}
+		e.Phys[i] = b
+	}
+	enc := e.encode()
+	if fs.dedupEnabled() {
+		h1, h2 := hashBytes(raw)
+		if err := fs.tree.Put(btreeDedupKey(h1, h2), enc); err != nil {
+			return err
+		}
+	}
+	fs.RawBytes += uint64(len(raw))
+	fs.CompressedBytes += uint64(len(stored))
+	return fs.tree.Put(btreeExtentKey(ino, chunk), enc)
+}
+
+// readBlockWithHeal 读数据块，主副本损坏时用第二副本修复（自愈）。
+func (tx *Txn) readBlockWithHeal(e *extent, idx int) ([]byte, error) {
+	fs := tx.fs
+	buf := make([]byte, disk.PayloadSize)
+	if err := fs.dev.ReadBlock(e.Phys[idx], buf); err == nil {
+		return buf, nil
+	}
+	if e.Nrep < 2 || idx != 0 {
+		return nil, ErrCorrupt
+	}
+	alt := make([]byte, disk.PayloadSize)
+	if err := fs.dev.ReadBlock(e.Phys[1], alt); err != nil {
+		return nil, ErrCorrupt
+	}
+	if err := fs.dev.WriteBlock(e.Phys[0], alt); err != nil {
+		return nil, err
+	}
+	fs.ReplicaHeals++
+	copy(buf, alt)
+	return buf, nil
+}
+
+// readChunk 读出原始数据（ChunkSize 字节）。
+func (tx *Txn) readChunk(ino, chunk uint64) ([]byte, bool, error) {
+	e, ok, err := tx.getExtent(ino, chunk)
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	payload, err := tx.readBlockWithHeal(e, 0)
+	if err != nil {
+		return nil, false, err
+	}
+	stored := payload[:e.StoredLen]
+	if e.Comp == CompDeflate {
+		rr := flateReaderPool.Get().(io.ReadCloser)
+		if err := rr.(flate.Resetter).Reset(bytes.NewReader(stored), nil); err != nil {
+			return nil, false, ErrCorrupt
+		}
+		r := rr
+		defer func() {
+			r.Close()
+			flateReaderPool.Put(r)
+		}()
+		out := make([]byte, e.RawLen)
+		if _, err := io.ReadFull(r, out); err != nil {
+			return nil, false, ErrCorrupt
+		}
+		return out, true, nil
+	}
+	out := make([]byte, e.RawLen)
+	copy(out, stored)
+	return out, true, nil
+}
+
+// ReadAt 读取文件区间，空洞补零。
+func (tx *Txn) ReadAt(in *Inode, off int64, buf []byte) (int, error) {
+	if off < 0 {
+		return 0, ErrInvalid
+	}
+	if off >= int64(in.Size) {
+		return 0, io.EOF
+	}
+	max := int(int64(in.Size) - off)
+	n := len(buf)
+	if n > max {
+		n = max
+	}
+	fs := tx.fs
+	fs.Reads++
+	startChunk := uint64(off) / ChunkSize
+	endChunk := uint64(off+int64(n)-1) / ChunkSize
+	var cur []byte
+	curValid := false
+	curIdx := ^uint64(0)
+	for i := 0; i < n; {
+		abs := off + int64(i)
+		chunk := uint64(abs) / ChunkSize
+		_ = startChunk
+		_ = endChunk
+		if chunk != curIdx {
+			data, ok, err := tx.readChunk(in.Ino, chunk)
+			if err != nil {
+				return i, err
+			}
+			cur, curValid, curIdx = data, ok, chunk
+		}
+		within := int(uint64(abs) % ChunkSize)
+		cnt := ChunkSize - within
+		if cnt > n-i {
+			cnt = n - i
+		}
+		if curValid {
+			copy(buf[i:i+cnt], cur[within:within+cnt])
+		} else {
+			for j := 0; j < cnt; j++ {
+				buf[i+j] = 0
+			}
+		}
+		i += cnt
+	}
+	if n == max {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+// WriteAt 写入文件区间（部分写走读-改-写）。
+func (tx *Txn) WriteAt(in *Inode, off int64, data []byte) (int, error) {
+	if off < 0 {
+		return 0, ErrInvalid
+	}
+	if off > 1<<48 {
+		return 0, ErrInvalid
+	}
+	fs := tx.fs
+	written := 0
+	for written < len(data) {
+		abs := off + int64(written)
+		chunk := uint64(abs) / ChunkSize
+		within := int(uint64(abs) % ChunkSize)
+		cnt := ChunkSize - within
+		if cnt > len(data)-written {
+			cnt = len(data) - written
+		}
+		if within == 0 && cnt == ChunkSize {
+			if err := tx.writeChunk(in.Ino, chunk, data[written:written+cnt]); err != nil {
+				return written, err
+			}
+		} else {
+			cur, ok, err := tx.readChunk(in.Ino, chunk)
+			if err != nil {
+				return written, err
+			}
+			if !ok {
+				cur = make([]byte, ChunkSize)
+			}
+			copy(cur[within:within+cnt], data[written:written+cnt])
+			if err := tx.writeChunk(in.Ino, chunk, cur); err != nil {
+				return written, err
+			}
+		}
+		fs.Writes++
+		written += cnt
+	}
+	if end := uint64(off) + uint64(len(data)); end > in.Size {
+		in.Size = end
+	}
+	in.Mtime = now()
+	in.Ctime = now()
+	if err := tx.putInode(in); err != nil {
+		return written, err
+	}
+	return written, nil
+}
+
+// Truncate 截断/扩展文件（扩展为稀疏空洞）。
+func (tx *Txn) Truncate(in *Inode, size int64) error {
+	if size < 0 {
+		return ErrInvalid
+	}
+	if in.IsDir() {
+		return ErrIsDir
+	}
+	if size < int64(in.Size) {
+		lastKeep := uint64(size) / ChunkSize
+		if uint64(size)%ChunkSize == 0 && size > 0 {
+			// 保留 [0, lastKeep) 的块
+		} else {
+			lastKeep = lastKeep + 1
+		}
+		lo := btree.MakeKey(btree.TExtent, in.Ino, lastKeep)
+		hi := prefixEnd(btree.TExtent, in.Ino)
+		var keys []btree.Key
+		if err := tx.fs.tree.Scan(lo, &hi, func(k btree.Key, _ []byte) bool {
+			keys = append(keys, k)
+			return true
+		}); err != nil {
+			return err
+		}
+		for _, k := range keys {
+			if _, err := tx.fs.tree.Delete(k); err != nil {
+				return err
+			}
+		}
+	}
+	in.Size = uint64(size)
+	in.Mtime = now()
+	in.Ctime = now()
+	return tx.putInode(in)
+}
+
+// ReadAll 读取整个文件。
+func (fs *FS) ReadAll(path string) ([]byte, error) {
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	in, err := tx.resolve(path)
+	if err != nil {
+		return nil, err
+	}
+	if in.IsDir() {
+		return nil, ErrIsDir
+	}
+	out := make([]byte, in.Size)
+	if in.Size == 0 {
+		return out, nil
+	}
+	if _, err := tx.ReadAt(in, 0, out); err != nil && err != io.EOF {
+		return nil, err
+	}
+	return out, nil
+}
+
+// WriteFile 覆盖写整个文件（一次事务、一次提交）。
+func (fs *FS) WriteFile(path string, data []byte) error {
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	in, err := tx.resolve(path)
+	if err == ErrNotFound {
+		in, err = tx.createFile(path, 0o644, 0, 0)
+	}
+	if err != nil {
+		return err
+	}
+	if in.IsDir() {
+		return ErrIsDir
+	}
+	if err := tx.Truncate(in, 0); err != nil {
+		return err
+	}
+	if _, err := tx.WriteAt(in, 0, data); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+var _ = disk.ErrCorrupt

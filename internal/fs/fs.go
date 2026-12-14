@@ -1,0 +1,582 @@
+package fs
+
+import (
+	"bytes"
+	"encoding/binary"
+	"fmt"
+	"strings"
+	"sync"
+
+	"mergexfs/internal/btree"
+	"mergexfs/internal/disk"
+)
+
+// FS 是一个已挂载（已打开）的 MergeXFS 实例。
+type FS struct {
+	dev    disk.BlockIO
+	sealer *disk.Sealer
+	sup    Super
+	tree   *btree.Tree
+
+	mu      sync.RWMutex // 事务锁：一把写锁，读写互斥
+	allocMu sync.Mutex
+	used    *bitset
+	free    []uint64
+
+	// 统计
+	Reads, Writes, DedupHits, CompressedBytes, RawBytes uint64
+	ReplicaHeals                                        uint64
+}
+
+func newTreeOn(r btree.Reader) *btree.Tree { return btree.New(r) }
+
+// ---- 位图 ----
+
+type bitset struct{ w []uint64 }
+
+func newBitset(n uint64) *bitset { return &bitset{w: make([]uint64, (n+63)/64+1)} }
+
+func (b *bitset) set(i uint64)   { b.w[i>>6] |= 1 << (i & 63) }
+func (b *bitset) clear(i uint64) { b.w[i>>6] &^= 1 << (i & 63) }
+func (b *bitset) test(i uint64) bool {
+	if i>>6 >= uint64(len(b.w)) {
+		return false
+	}
+	return b.w[i>>6]&(1<<(i&63)) != 0
+}
+func (b *bitset) count() uint64 {
+	var n uint64
+	for _, v := range b.w {
+		for v != 0 {
+			v &= v - 1
+			n++
+		}
+	}
+	return n
+}
+
+// ---- 设备适配（btree.Reader / btree.Writer）----
+
+func (fs *FS) ReadNode(ptr uint64) ([]byte, error) {
+	buf := make([]byte, disk.PayloadSize)
+	if err := fs.dev.ReadBlock(ptr, buf); err != nil {
+		return nil, err
+	}
+	return buf, nil
+}
+
+func (fs *FS) AllocWrite(payload []byte) (uint64, error) {
+	b, err := fs.allocBlock()
+	if err != nil {
+		return 0, err
+	}
+	buf := make([]byte, disk.PayloadSize)
+	copy(buf, payload)
+	if err := fs.dev.WriteBlock(b, buf); err != nil {
+		return 0, err
+	}
+	return b, nil
+}
+
+func (fs *FS) allocBlock() (uint64, error) {
+	fs.allocMu.Lock()
+	defer fs.allocMu.Unlock()
+	if len(fs.free) == 0 {
+		return 0, ErrNoSpace
+	}
+	b := fs.free[len(fs.free)-1]
+	fs.free = fs.free[:len(fs.free)-1]
+	if fs.used.test(b) {
+		return fs.allocBlock()
+	}
+	fs.used.set(b)
+	return b, nil
+}
+
+func (fs *FS) markUsed(b uint64) {
+	fs.used.set(b)
+}
+
+// releaseBlock 立刻回收一个块（用于测试/GC 之外）。
+func (fs *FS) releaseBlock(b uint64) {
+	if b < DataStart {
+		return
+	}
+	fs.used.clear(b)
+	fs.free = append(fs.free, b)
+}
+
+func (fs *FS) rebuildFree() {
+	fs.allocMu.Lock()
+	defer fs.allocMu.Unlock()
+	fs.free = fs.free[:0]
+	total := fs.dev.NumBlocks()
+	for b := total; b > DataStart; b-- {
+		i := b - 1
+		if !fs.used.test(i) {
+			fs.free = append(fs.free, i)
+		}
+	}
+}
+
+// ---- 打开 / 关闭 ----
+
+// OpenOptions 是挂载参数。
+type OpenOptions struct {
+	Passphrase string
+	ReadOnly   bool
+}
+
+// Open 打开镜像并完成一致性检查前的准备（不做 fsck）。
+func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
+	fs := &FS{dev: dev}
+	sup, err := fs.readSuper()
+	if err != nil {
+		return nil, err
+	}
+	if sup.TotalBlocks > dev.NumBlocks() {
+		return nil, fmt.Errorf("%w: 超级块声明 %d 块，设备只有 %d 块（镜像被截断？）", ErrCorrupt, sup.TotalBlocks, dev.NumBlocks())
+	}
+	if sup.BlockSize != disk.BlockSize {
+		return nil, fmt.Errorf("%w: 块大小 %d 不受支持", ErrCorrupt, sup.BlockSize)
+	}
+	if sup.Encrypted() {
+		if opt.Passphrase == "" {
+			return nil, ErrEncrypted
+		}
+		key := disk.DeriveKey(opt.Passphrase, sup.Salt[:], int(sup.KDFIter))
+		sealer, err := disk.NewSealer(key)
+		if err != nil {
+			return nil, err
+		}
+		fs.sealer = sealer
+	} else {
+		sealer, _ := disk.NewSealer(nil)
+		fs.sealer = sealer
+	}
+	dev.SetSealer(fs.sealer)
+	fs.sup = *sup
+	fs.used = newBitset(sup.TotalBlocks)
+	fs.tree = newTreeOn(fs)
+	tr, err := btree.Open(fs, sup.RootPtr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: 根节点不可读: %v", ErrCorrupt, err)
+	}
+	fs.tree = tr
+	fs.markUsed(SuperA)
+	fs.markUsed(SuperB)
+	fs.markUsed(Reserved)
+	if err := fs.markReachable(); err != nil {
+		return nil, err
+	}
+	fs.rebuildFree()
+	return fs, nil
+}
+
+// SetSealer 由设备实现提供，用于切换密钥（打开加密卷时）。
+func (fs *FS) Sealer() *disk.Sealer { return fs.sealer }
+
+func (fs *FS) Close() error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	fs.dev.Sync()
+	return fs.dev.Close()
+}
+
+func (fs *FS) Super() Super      { return fs.sup }
+func (fs *FS) Tree() *btree.Tree { return fs.tree }
+func (fs *FS) Dev() disk.BlockIO { return fs.dev }
+
+// ---- 事务 ----
+
+// Txn 是一次写事务，持有排他锁。
+type Txn struct {
+	fs   *FS
+	done bool
+	ro   bool
+}
+
+// Begin 开始写事务。
+func (fs *FS) Begin() *Txn {
+	fs.mu.Lock()
+	return &Txn{fs: fs}
+}
+
+// BeginRead 以读事务方式持锁执行。
+func (fs *FS) BeginRead() *Txn {
+	fs.mu.RLock()
+	return &Txn{fs: fs, ro: true}
+}
+
+// Commit 原子提交：把脏节点写到新块、写超级块并落盘。
+func (tx *Txn) Commit() error {
+	fs := tx.fs
+	if tx.done {
+		return fmt.Errorf("事务已结束")
+	}
+	tx.done = true
+	if tx.readOnly() {
+		fs.mu.RUnlock()
+		return nil
+	}
+	defer fs.mu.Unlock()
+
+	root, err := fs.tree.Commit(fs)
+	if err != nil {
+		return err
+	}
+	if err := fs.dev.Sync(); err != nil { // 数据先落盘
+		return err
+	}
+	fs.sup.Gen++
+	fs.sup.RootPtr = root
+	fs.sup.TotalBlocks = fs.dev.NumBlocks()
+	if err := fs.writeSuper(); err != nil {
+		return err
+	}
+	return fs.dev.Sync()
+}
+
+func (tx *Txn) readOnly() bool { return tx.ro }
+
+// Abort 放弃事务（内存树丢弃，盘上旧根仍有效）。
+func (tx *Txn) Abort() {
+	if tx.done {
+		return
+	}
+	tx.done = true
+	fs := tx.fs
+	if tx.readOnly() {
+		fs.mu.RUnlock()
+		return
+	}
+	// 丢弃未提交的内存修改，回到盘上的已提交根
+	_ = fs.tree.SetRoot(fs.sup.RootPtr)
+	fs.mu.Unlock()
+}
+
+// ---- inode 基本读写（事务内）----
+
+func btreeInodeKey(ino uint64) btree.Key     { return btree.MakeKey(btree.TInode, ino, 0) }
+func btreeExtentKey(ino, c uint64) btree.Key { return btree.MakeKey(btree.TExtent, ino, c) }
+func btreeDirentKey(dir, h uint64) btree.Key { return btree.MakeKey(btree.TDirent, dir, h) }
+func btreeSymlinkKey(ino uint64) btree.Key   { return btree.MakeKey(btree.TSymlink, ino, 0) }
+func btreeSnapKey(id uint64) btree.Key       { return btree.MakeKey(btree.TSnap, id, 0) }
+func btreeDedupKey(h1, h2 uint64) btree.Key  { return btree.MakeKey(btree.TDedup, h1, h2) }
+
+// prefixRange 返回某个键类型 + ino 前缀的上界。
+func prefixEnd(t uint8, ino uint64) btree.Key { return btree.MakeKey(t, ino+1, 0) }
+
+func (tx *Txn) getInode(ino uint64) (*Inode, error) {
+	v, ok, err := tx.fs.tree.Get(btreeInodeKey(ino))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: inode %d", ErrNotFound, ino)
+	}
+	return decodeInode(ino, v)
+}
+
+func (tx *Txn) putInode(i *Inode) error {
+	return tx.fs.tree.Put(btreeInodeKey(i.Ino), i.encode())
+}
+
+func (tx *Txn) newInode(mode uint32, uid, gid uint32) (*Inode, error) {
+	tx.fs.sup.NextIno++
+	ino := tx.fs.sup.NextIno
+	i := &Inode{
+		Ino:   ino,
+		Mode:  mode,
+		UID:   uid,
+		GID:   gid,
+		Nlink: 1,
+		Atime: now(),
+		Mtime: now(),
+		Ctime: now(),
+	}
+	if i.IsDir() {
+		i.Nlink = 2
+	}
+	if err := tx.putInode(i); err != nil {
+		return nil, err
+	}
+	return i, nil
+}
+
+// ---- 目录项 ----
+
+// DirEntry 是目录项。
+type DirEntry struct {
+	Name string
+	Ino  uint64
+	Type uint8
+}
+
+func encodeDirents(es []DirEntry) []byte {
+	var b bytes.Buffer
+	var tmp [10]byte
+	for _, e := range es {
+		binary.BigEndian.PutUint16(tmp[0:2], uint16(len(e.Name)))
+		b.Write(tmp[0:2])
+		b.WriteString(e.Name)
+		binary.BigEndian.PutUint64(tmp[0:8], e.Ino)
+		b.Write(tmp[0:8])
+		b.WriteByte(e.Type)
+	}
+	return b.Bytes()
+}
+
+func decodeDirents(buf []byte) ([]DirEntry, error) {
+	var out []DirEntry
+	off := 0
+	for off+11 <= len(buf) {
+		nl := int(binary.BigEndian.Uint16(buf[off : off+2]))
+		off += 2
+		if off+nl+9 > len(buf) {
+			return nil, ErrCorrupt
+		}
+		name := string(buf[off : off+nl])
+		off += nl
+		ino := binary.BigEndian.Uint64(buf[off : off+8])
+		off += 8
+		t := buf[off]
+		off++
+		out = append(out, DirEntry{Name: name, Ino: ino, Type: t})
+	}
+	return out, nil
+}
+
+func (tx *Txn) getDirents(dir uint64) ([]DirEntry, error) {
+	var out []DirEntry
+	lo := btree.MakeKey(btree.TDirent, dir, 0)
+	hi := prefixEnd(btree.TDirent, dir)
+	err := tx.fs.tree.Scan(lo, &hi, func(k btree.Key, v []byte) bool {
+		es, err := decodeDirents(v)
+		if err != nil {
+			return false
+		}
+		out = append(out, es...)
+		return true
+	})
+	return out, err
+}
+
+func (tx *Txn) lookup(dir uint64, name string) (*Inode, error) {
+	if name == "" || len(name) > MaxNameLen {
+		return nil, ErrInvalid
+	}
+	h := hashName(name)
+	v, ok, err := tx.fs.tree.Get(btreeDirentKey(dir, h))
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrNotFound
+	}
+	es, err := decodeDirents(v)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range es {
+		if e.Name == name {
+			return tx.getInode(e.Ino)
+		}
+	}
+	return nil, ErrNotFound
+}
+
+// validateName 校验目录项名：不允许空、超长、路径分隔符、NUL、"." 与 ".."。
+// 这一层是防御性的——手工构造的镜像也可能塞进非法名字，导出时必须挡住。
+func validateName(name string) error {
+	if name == "" || len(name) > MaxNameLen {
+		return ErrInvalid
+	}
+	if name == "." || name == ".." {
+		return ErrInvalid
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] == '/' || name[i] == 0 {
+			return ErrInvalid
+		}
+	}
+	return nil
+}
+
+func (tx *Txn) addDirent(dir uint64, e DirEntry) error {
+	if err := validateName(e.Name); err != nil {
+		return err
+	}
+	h := hashName(e.Name)
+	k := btreeDirentKey(dir, h)
+	v, ok, err := tx.fs.tree.Get(k)
+	if err != nil {
+		return err
+	}
+	var es []DirEntry
+	if ok {
+		es, err = decodeDirents(v)
+		if err != nil {
+			return err
+		}
+		for _, old := range es {
+			if old.Name == e.Name {
+				return ErrExists
+			}
+		}
+	}
+	es = append(es, e)
+	return tx.fs.tree.Put(k, encodeDirents(es))
+}
+
+func (tx *Txn) removeDirent(dir uint64, name string) error {
+	h := hashName(name)
+	k := btreeDirentKey(dir, h)
+	v, ok, err := tx.fs.tree.Get(k)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrNotFound
+	}
+	es, err := decodeDirents(v)
+	if err != nil {
+		return err
+	}
+	out := es[:0]
+	found := false
+	for _, e := range es {
+		if e.Name == name {
+			found = true
+			continue
+		}
+		out = append(out, e)
+	}
+	if !found {
+		return ErrNotFound
+	}
+	if len(out) == 0 {
+		_, err = tx.fs.tree.Delete(k)
+		return err
+	}
+	return tx.fs.tree.Put(k, encodeDirents(out))
+}
+
+// ---- 路径解析 ----
+
+// splitPath 把路径拆成非空段。
+func splitPath(p string) []string {
+	var out []string
+	for _, s := range strings.Split(p, "/") {
+		if s == "" || s == "." {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// resolveParent 返回父目录 inode 与最后一段名字。
+func (tx *Txn) resolveParent(path string) (*Inode, string, error) {
+	segs := splitPath(path)
+	if len(segs) == 0 {
+		return nil, "", ErrInvalid
+	}
+	name := segs[len(segs)-1]
+	if name == ".." || name == "." {
+		return nil, "", ErrInvalid
+	}
+	parent := "/" + strings.Join(segs[:len(segs)-1], "/")
+	pin, err := tx.resolve(parent)
+	if err != nil {
+		return nil, "", err
+	}
+	if !pin.IsDir() {
+		return nil, "", ErrNotDir
+	}
+	return pin, name, nil
+}
+
+// Grow 在线扩容（镜像文件必须先扩容）。
+func (fs *FS) Grow(nblk uint64) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if nblk > fs.dev.NumBlocks() {
+		return fmt.Errorf("设备只有 %d 块，无法扩到 %d（请先扩容镜像文件）", fs.dev.NumBlocks(), nblk)
+	}
+	if nblk <= fs.sup.TotalBlocks {
+		return fmt.Errorf("目标大小 %d 不大于当前 %d", nblk, fs.sup.TotalBlocks)
+	}
+	old := fs.sup.TotalBlocks
+	fs.sup.TotalBlocks = nblk
+	fs.used = growBitset(fs.used, nblk)
+	for b := old; b < nblk; b++ {
+		fs.used.clear(b)
+	}
+	fs.rebuildFree()
+	fs.sup.Gen++
+	if err := fs.writeSuper(); err != nil {
+		return err
+	}
+	return fs.dev.Sync()
+}
+
+func growBitset(b *bitset, n uint64) *bitset {
+	need := (n+63)/64 + 1
+	if uint64(len(b.w)) >= need {
+		return b
+	}
+	nb := &bitset{w: make([]uint64, need)}
+	copy(nb.w, b.w)
+	return nb
+}
+
+// ---- 对外只读接口 ----
+
+// Stat 返回路径对应的 inode。
+func (fs *FS) Stat(path string) (*Inode, error) {
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	return tx.resolve(path)
+}
+
+// List 列出目录项。
+func (fs *FS) List(path string) ([]DirEntry, error) {
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	in, err := tx.resolve(path)
+	if err != nil {
+		return nil, err
+	}
+	if !in.IsDir() {
+		return nil, ErrNotDir
+	}
+	return tx.getDirents(in.Ino)
+}
+
+// Readlink 读取符号链接目标。
+func (fs *FS) Readlink(path string) (string, error) {
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	in, err := tx.resolve(path)
+	if err != nil {
+		return "", err
+	}
+	if in.Type() != TypeSymlink {
+		return "", fmt.Errorf("%w: 不是符号链接", ErrInvalid)
+	}
+	v, ok, err := fs.tree.Get(btreeSymlinkKey(in.Ino))
+	if err != nil || !ok {
+		return "", ErrCorrupt
+	}
+	return string(v), nil
+}
+
+// Statfs 返回容量信息。
+func (fs *FS) Statfs() (total, used, free uint64) {
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	total = fs.dev.NumBlocks()
+	used = fs.used.count()
+	return total, used, total - used
+}

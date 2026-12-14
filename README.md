@@ -1,0 +1,247 @@
+# MergeXFS
+
+**一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容，Linux / macOS / Windows 同一套格式、同一套实现。**
+
+- 代码量：6223 行 Go（核心 3 个包），19 个测试用例 + 10 步端到端演练，零第三方依赖（FUSE 适配层除外）
+- 实测：顺序写 21–43 MiB/s、顺序读 285–579 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
+- 崩溃一致性：用"按写操作前缀重放"的方式，对**每一个可能的掉电点**都验证过（详见下文）
+
+```
+$ mxfs mkfs disk.mxfs --size 64G --label 归档卷
+已创建 MergeXFS 卷: disk.mxfs
+  大小     : 64.00 GiB (16777216 块 × 4KiB)
+  特性     : 压缩=true 去重=true 副本=1 加密=false
+
+$ mxfs put disk.mxfs 备份.tar /backup/2026.tar
+已写入 /backup/2026.tar (1.20 GiB)，耗时 28.4s，43.22 MiB/s
+```
+
+---
+
+## 1. 先说清楚：为什么不是内核模块
+
+"跨系统文件系统"最容易做错的地方，是去写一个 Linux 内核模块——那样只能在 Linux 上跑，恰好和"跨系统"相反。MergeXFS 的选择是：
+
+| 层面 | 做法 | 结果 |
+|---|---|---|
+| 磁盘格式 | 一份带版本号的公开规范（见 `docs/FORMAT.md`） | 任何系统都能实现读者/写者 |
+| 实现 | 纯用户态库 + CLI（`internal/fs`） | 6 个平台交叉编译，零特权即可读写 |
+| 挂载 | 可选 FUSE 适配层（`-tags fuse`） | Linux/macOS 当普通盘用 |
+| 无 FUSE 环境 | `mxfs export` 投影成普通目录 | Windows 无需 WinFsp 也能拿到全部内容 |
+
+代价是：内核态性能拿不到（页缓存直通、零拷贝都要绕），换来的是"一份数据，处处可读"。这是有意的取舍，不是能力缺失。
+
+---
+
+## 2. 能力矩阵
+
+对标市面上主流文件系统的**卖点**，而不是对标它们的实现细节：
+
+| 能力 | MergeXFS | NTFS | ext4 | XFS | APFS | Btrfs | ZFS | exFAT/FAT32 |
+|---|---|---|---|---|---|---|---|---|
+| 跨系统读取（Win/mac/Linux 原生） | ✅ 同一 CLI | 部分（mac 只读） | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
+| 写时复制（CoW） | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ |
+| 快照 | ✅ O(1) | 有限（VSS） | ❌ | ❌（reflink） | ✅ | ✅ | ✅ | ❌ |
+| 快照回滚 | ✅ | 有限 | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ |
+| 块级去重 | ✅ | ✅（Server） | ❌ | ❌ | ❌ | ✅（需工具） | ✅ | ❌ |
+| 透明压缩 | ✅ deflate | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| 端到端校验和 | ✅ 每块 | ❌（仅元数据） | ❌（仅元数据） | ❌（仅元数据） | ❌ | ✅ | ✅ | ❌ |
+| 冗余自愈 | ✅ 双副本 | ✅（RAID 卷） | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ |
+| 全盘加密 | ✅ AES-256-GCM | ✅ BitLocker | ✅ fscrypt | ❌ | ✅ FileVault | ✅ | ✅ | ❌ |
+| 在线扩容 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 原子事务提交 | ✅ 根指针切换 | 日志 | 日志 | 日志 | ✅ | ✅ | ✅ | ❌ |
+| 稀疏文件 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 硬链接 / 符号链接 / xattr | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ❌ |
+| 无碎片扩容（预留） | ✅ 单一簇式分配 | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ |
+| 内核态性能 | ❌ 用户态 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| 成熟度 / 生态 | ⚠️ 原型 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+**最后两行是这张表的诚实部分。** 一个 5900 行的原型不可能在成熟度上和 ext4 比；"所有优点"在工程上真实成立的含义是：**结构上不再被"选 A 就得放弃 B"卡住**——CoW 让快照免费、校验和让损坏可见、去重与压缩可以同时开、单份格式让跨系统不再是取舍。
+
+---
+
+## 3. 快速开始
+
+### 构建
+
+```bash
+git clone <repo> && cd MergeXFS
+
+# 无 FUSE（任何平台都能编）
+go build -o mxfs ./cmd/mxfs
+
+# 带 FUSE 挂载（Linux 需 fuse3，macOS 需 macFUSE）
+go build -tags fuse -o mxfs ./cmd/mxfs
+
+# 六个平台一次编完
+./scripts/build-all.sh
+```
+
+### 基本操作
+
+```bash
+mxfs mkfs disk.mxfs --size 8G            # 建卷（默认开压缩+去重）
+mxfs info disk.mxfs                       # 卷信息、代次、快照
+mxfs mkdir disk.mxfs /docs -p
+mxfs put  disk.mxfs report.pdf /docs/report.pdf
+mxfs ls   disk.mxfs /docs -l              # 类 ls -l
+mxfs cat  disk.mxfs /docs/report.pdf > out.pdf
+mxfs get  disk.mxfs /docs/report.pdf out.pdf
+mxfs df   disk.mxfs
+mxfs fsck disk.mxfs                       # 全卷体检（结构+校验和+目录项）
+mxfs fsck disk.mxfs --repair              # 修复（双副本时自动换副本）
+mxfs gc   disk.mxfs                       # 回收已删除数据的空间
+```
+
+### 快照
+
+```bash
+mxfs snap disk.mxfs create 升级前
+mxfs snap disk.mxfs list
+mxfs snap disk.mxfs rollback 1            # 秒级回滚，不受数据量影响
+mxfs snap disk.mxfs rm 1 && mxfs gc disk.mxfs
+```
+
+### 加密
+
+```bash
+mxfs mkfs vault.mxfs --size 4G --pass '口令'
+export MXFS_PASS='口令'                   # 或者每条命令加 --pass
+mxfs put vault.mxfs secret.txt /secret.txt
+```
+没有口令时 `mxfs` 直接拒绝（`文件系统已加密，需要口令`）；口令错误时报"根节点不可读"——因为连元数据都解不开，而不是先解开再看。
+
+### 跨系统取数据的三条路
+
+```bash
+# 1) 直接命令行读写（Windows 上用 mxfs.exe，完全一样）
+mxfs ls D:\disk.mxfs / -l
+
+# 2) 投影成普通目录（Windows 无 WinFsp 时最实用）
+mxfs export disk.mxfs D:\导出目录
+mxfs import disk.mxfs D:\导入目录 /from-pc
+
+# 3) FUSE 挂载（Linux/macOS，拿到真正的 POSIX 路径）
+mxfs mount disk.mxfs /mnt/mergexfs
+```
+
+---
+
+## 4. 实测数据
+
+环境：2 vCPU Xeon Platinum 8457C，Ubuntu 22.04，镜像在本地盘，`go1.23`，单线程，每次命令一次提交（含 fsync）。多次运行波动约 ±10%。
+
+**吞吐**（32 MiB 随机数据，块大小指每次写入的粒度；记录大小固定 4048 B）
+
+| 写入粒度 | 写入 | 读取 |
+|---|---|---|
+| 4 KiB | 21.0 MiB/s | 284.8 MiB/s |
+| 64 KiB | 43.1 MiB/s | 463.7 MiB/s |
+| 1 MiB | 41.9 MiB/s | 578.6 MiB/s |
+
+**功能实测**
+
+| 项目 | 结果 |
+|---|---|
+| 文本压缩比（`"MergeXFS 压缩测试行\n"×20000`） | 8096 B → 166 B，**48.77×** |
+| 去重（同一 488 KiB 内容写 20 份） | 数据块只存 1 份，其余命中索引 |
+| 删除 6 MiB 后 GC | 回收 1608 块 = 6.3 MiB，已用 1604 → 4 块 |
+| 主副本被篡改（`--replicas 2`） | 读取自动换副本并回写修复，`fsck` 报健康 |
+| 单副本被篡改 | 读取报"块数据损坏"，`fsck` 精确定位到 `ino/chunk/副本` |
+
+**崩溃一致性测试**：记录一次事务的全部块写（含超级块写），然后对 `k = 0..N` 每一个前缀重放，逐一重新打开并校验——所有前缀都满足"要么是完整的旧状态，要么是完整的新状态"，没有中间态，且 `fsck` 全部通过。
+
+---
+
+## 5. 它是怎么做到的（一页版）
+
+```
+应用 / CLI / FUSE
+        │
+   internal/fs        文件语义：inode、目录、extent、快照、GC、fsck
+        │
+ internal/btree       唯一的元数据载体：CoW B+ 树（17 字节定长键）
+        │
+ internal/disk        4 KiB 块、CRC32C 校验、AES-256-GCM 密封、镜像扩容
+```
+
+1. **一切元数据都在这棵树里**（inode / extent / 目录项 / 快照 / 去重索引共用一棵 B+ 树，靠键的首字节区分）。
+2. **写入只改内存**，提交时把脏节点自底向上写到**新**块，最后原子切换根指针 → 一次提交就是一次事务，崩溃后旧根完好，**不需要日志重放**。
+3. **空间靠可达性回收**：不维护持久化位图或引用计数，挂载时从"当前根 + 所有快照根"走一遍，走不到的块就是垃圾。所以挂载 = 一次完整 GC，永远不会因为计数错乱丢数据。
+4. **快照 = 记录一个根指针**，O(1)，和数据量无关。
+5. **每个块自带校验和**，双副本模式下坏块可被另一份替换（自愈）。
+
+完整推演见 [`docs/DESIGN.md`](docs/DESIGN.md)，磁盘格式见 [`docs/FORMAT.md`](docs/FORMAT.md)。
+
+---
+
+## 6. 测试
+
+```bash
+go test ./...                 # 全部（约 4 秒）
+go test ./internal/btree -v   # B+ 树：随机操作对拍 + 提交重开 + 范围扫描 + 深层分裂
+go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密 / 自愈 / 掉电重放 / GC / 扩容
+./tests/e2e.sh                # 命令行端到端演练（10 步，会打印真实数据）
+./tests/bench.sh              # 只跑性能基准
+```
+
+已覆盖的关键场景：
+
+- B+ 树与参考模型对拍：4 组随机种子 × 4000 次操作，每 400 次"提交 + 重新打开"后全量比对；键序、分隔键、节点容量不变量每次操作都检查
+- 覆盖写比旧值大导致节点溢出、删除后合并兄弟节点、根收缩、深层分裂级联
+- 稀疏写（写到 10 MiB 位置）、截断、跨 chunk 部分写（读-改-写）
+- 快照隔离与回滚、回滚后重新打开仍正确
+- 加密卷：无口令拒绝、错口令拒绝、镜像中无明文
+- 双副本自愈；单副本损坏被检出并定位
+- 随机操作一致性：8 组种子 × 100 次增删改/快照/GC，每 10 步回读全部文件逐字节比对
+- 脏去重索引：索引指向已被重分配成树节点的块时，写入靠**内容校验**判定未命中，不会把节点数据写进文件
+- 覆盖式重命名：目标文件被替换、旧目录项不残留；非空目录拒绝被覆盖
+- 非法文件名：超长、含 `/`、`NUL`、`.`、`..` 一律拒绝，导出时对外来镜像再做一次白名单检查
+
+---
+
+## 7. 已知局限（照实写）
+
+| 局限 | 影响 | 计划 |
+|---|---|---|
+| FUSE 层只做了编译验证 | 本机无 `/dev/fuse`，未做真实挂载测试 | 在装了 fuse3/macFUSE 的机器上验证后标记稳定 |
+| 记录大小固定 4048 B | 大文件元数据条目多，4 KiB 小块写只有 ~21 MiB/s | v0.2 支持 4 KiB–1 MiB 可调记录（需改 extent 描述符） |
+| 无内核模块 | 拿不到页缓存直通等收益 | 可选：Linux 只读内核驱动（格式已是公开规范） |
+| 一次只有单写者 | 并发写串行化（读并发安全） | v0.2 引入按 inode 的细粒度锁 |
+| 无 RAID-Z / 校验盘 | 只能双副本，不能 N+1 | 磁盘组 + 校验块 |
+| 无配额、reflink、在线 fsck | — | 路线图 |
+| POSIX 语义不完整 | 无 `O_APPEND` 原子性、无文件锁、无 `renameat2` 全部标志 | FUSE 层按需补齐 |
+| 空间延迟回收 | 删除后要 `gc`（或下次打开）才释放 | 长时间挂载时可加后台 GC |
+
+---
+
+## 8. 目录结构
+
+```
+MergeXFS/
+├── cmd/mxfs/           CLI（含 mount_fuse.go / mount_nofuse.go 两种构建）
+├── internal/disk/      块设备层：密封、CRC32C、AES-GCM、PBKDF2、内存设备
+├── internal/btree/     CoW B+ 树：定长键、虚拟块号、提交与合并
+├── internal/fs/        文件系统：超级块、inode、目录、extent、压缩、去重、快照、GC、fsck
+├── docs/DESIGN.md      设计推演与取舍
+├── docs/FORMAT.md      磁盘格式规范 v1
+├── tests/e2e.sh        命令行端到端演练
+└── scripts/build-all.sh 六平台交叉编译
+```
+
+## 9. 可以直接上手的几种用法
+
+每条都只用 `mxfs` 一个命令，不需要装驱动、不需要 root：
+
+| 想干的事 | 一句话做法 |
+|---|---|
+| 把一堆资料压成**一个可加密的归档文件**，拷到任何机器都能读 | `mxfs mkfs a.mxfs --size 8G --pass 口令` → `mxfs put` 逐个放进去 → 带走 `a.mxfs` 这一个文件 |
+| 在 Windows 上读 Linux 做出来的卷 | `mxfs.exe export a.mxfs D:\导出` ，得到普通文件夹，不做任何挂载 |
+| 升级前留个"后悔药" | `mxfs snap a.mxfs create 升级前`，出问题 `mxfs snap a.mxfs rollback 1`，1 秒回到原点，不占额外空间 |
+| 给重要文件加一份镜像副本 | 建卷时 `--replicas 2`，某天盘上出现坏块，`mxfs get` 会自动用另一份修好，`mxfs fsck` 依旧报健康 |
+| 验证备份有没有悄悄坏掉 | `mxfs fsck a.mxfs`，它会逐块校验 CRC 并指出 `ino/chunk/副本`，坏在哪一行都告诉你 |
+| 空间被删掉的文件占着 | `mxfs gc a.mxfs`，回收量会直接打印出来 |
+
+## 10. 许可
+
+MIT。

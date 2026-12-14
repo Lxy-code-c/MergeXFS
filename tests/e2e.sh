@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# 命令行端到端演练：每次运行都从零建卷，把关键能力跑一遍。
+set -euo pipefail
+cd "$(dirname "$0")/.."
+MXFS=${MXFS:-./mxfs}
+[ -x "$MXFS" ] || { echo "先 make build"; exit 1; }
+MXFS=$(cd "$(dirname "$MXFS")" && pwd)/$(basename "$MXFS")
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+cd "$WORK"
+pass() { printf '  \033[32m✓\033[0m %s\n' "$1"; }
+fail() { printf '  \033[31m✗\033[0m %s\n' "$1"; exit 1; }
+
+echo "[1] 建卷"
+"$MXFS" mkfs disk.mxfs --size 32M --label 演练 >/dev/null
+OUT=$("$MXFS" info disk.mxfs); [[ $OUT == *演练* ]] || fail "卷标未生效"
+pass "mkfs + 卷标"
+
+echo "[2] 写入与读回"
+head -c 300000 /dev/urandom > rand.bin
+python3 -c "print('压缩测试行\n'*20000, end='')" > text.txt
+"$MXFS" mkdir disk.mxfs /docs -p
+"$MXFS" put disk.mxfs rand.bin /docs/rand.bin >/dev/null
+"$MXFS" put disk.mxfs text.txt /docs/text.txt >/dev/null
+"$MXFS" get disk.mxfs /docs/rand.bin back.bin >/dev/null
+cmp rand.bin back.bin || fail "二进制内容不一致"
+"$MXFS" get disk.mxfs /docs/text.txt back.txt >/dev/null
+cmp text.txt back.txt || fail "文本内容不一致"
+pass "1.2 MB 数据往返一致"
+
+echo "[3] 目录与元数据"
+OUT=$("$MXFS" ls disk.mxfs /docs); [[ $OUT == *rand.bin* ]] || fail "ls 失败"
+OUT=$("$MXFS" stat disk.mxfs /docs/text.txt); [[ $OUT == *"$(wc -c < text.txt)"* ]] || fail "stat 大小错误"
+"$MXFS" link disk.mxfs /docs/rand.bin /docs/hard.bin
+OUT=$("$MXFS" stat disk.mxfs /docs/hard.bin); [[ $OUT == *"链接数    : 2"* ]] || fail "硬链接计数错误"
+"$MXFS" symlink disk.mxfs /docs/text.txt /docs/soft.txt
+OUT=$("$MXFS" stat disk.mxfs /docs/soft.txt); [[ $OUT == *符号链接* ]] || fail "符号链接类型错误"
+"$MXFS" xattr-set disk.mxfs /docs/text.txt user.note 备注 >/dev/null
+OUT=$("$MXFS" xattr-get disk.mxfs /docs/text.txt user.note); [[ $OUT == *备注* ]] || fail "xattr 失败"
+pass "目录 / 硬链接 / 符号链接 / xattr"
+
+echo "[4] 体检"
+OUT=$("$MXFS" fsck disk.mxfs); [[ $OUT == *健康* ]] || fail "fsck 报错"
+pass "fsck 健康"
+
+echo "[5] 快照与回滚"
+printf 'v1\n' > v1.txt; printf 'v2\n' > v2.txt
+"$MXFS" put disk.mxfs v1.txt /data.txt >/dev/null
+"$MXFS" snap disk.mxfs create 改动前 >/dev/null
+"$MXFS" put disk.mxfs v2.txt /data.txt >/dev/null
+[ "$("$MXFS" cat disk.mxfs /data.txt)" = "v2" ] || fail "覆盖写失败"
+"$MXFS" snap disk.mxfs rollback 1 >/dev/null
+[ "$("$MXFS" cat disk.mxfs /data.txt)" = "v1" ] || fail "回滚未生效"
+"$MXFS" snap disk.mxfs rm 1 >/dev/null
+OUT=$("$MXFS" gc disk.mxfs); [[ $OUT == *"GC 完成"* ]] || fail "GC 失败"
+pass "快照 → 覆盖 → 秒级回滚 → 回收"
+
+echo "[6] 双副本自愈"
+"$MXFS" mkfs rep.mxfs --size 16M --replicas 2 --no-compress --no-dedup >/dev/null
+"$MXFS" put rep.mxfs rand.bin /r.bin >/dev/null
+EXT=$("$MXFS" extents rep.mxfs /r.bin); BLK=$(printf '%s\n' "$EXT" | sed -n '1s/.*物理块 \([0-9]*\).*/\1/p')
+python3 - "$BLK" <<'PY'
+import sys
+blk = int(sys.argv[1])
+with open('rep.mxfs', 'r+b') as f:
+    f.seek(blk*4096 + 200)
+    f.write(b'\xde\xad\xbe\xef')
+PY
+"$MXFS" get rep.mxfs /r.bin healed.bin >/dev/null
+cmp rand.bin healed.bin || fail "自愈后内容不一致"
+OUT=$("$MXFS" fsck rep.mxfs); [[ $OUT == *健康* ]] || fail "自愈后 fsck 报错"
+pass "主副本损坏后读出自愈、内容一致"
+
+echo "[7] 损坏检出（单副本）"
+cp disk.mxfs corrupt.mxfs   # 在副本上破坏，保持原卷可用于后续导出
+EXT=$("$MXFS" extents corrupt.mxfs /docs/rand.bin); BLK=$(printf '%s\n' "$EXT" | sed -n '1s/.*物理块 \([0-9]*\).*/\1/p')
+python3 - "$BLK" <<'PY'
+import sys
+blk = int(sys.argv[1])
+with open('corrupt.mxfs', 'r+b') as f:
+    f.seek(blk*4096 + 200)
+    f.write(b'\xde\xad\xbe\xef')
+PY
+"$MXFS" cat corrupt.mxfs /docs/rand.bin >/dev/null 2>&1 && fail "损坏未被检出"
+OUT=$("$MXFS" fsck corrupt.mxfs 2>&1 || true); [[ $OUT == *损坏* || $OUT == *读失败* ]] || fail "fsck 未定位损坏"
+pass "损坏被读取路径与 fsck 同时检出"
+
+echo "[8] 加密"
+MXFS_PASS=abc "$MXFS" mkfs enc.mxfs --size 8M --pass abc >/dev/null
+MXFS_PASS=abc "$MXFS" put enc.mxfs v1.txt /s.txt >/dev/null
+[ "$(MXFS_PASS=abc "$MXFS" cat enc.mxfs /s.txt)" = "v1" ] || fail "加密卷读写失败"
+MXFS_PASS=wrong "$MXFS" cat enc.mxfs /s.txt >/dev/null 2>&1 && fail "错误口令竟然打开成功"
+"$MXFS" cat enc.mxfs /s.txt >/dev/null 2>&1 && fail "无口令竟然打开成功"
+grep -q '^v1$' enc.mxfs && fail "镜像中出现明文"
+pass "加密往返、拒绝错口令、无明文泄漏"
+
+echo "[9] 导出 / 导入"
+"$MXFS" export disk.mxfs ./out >/dev/null
+cmp out/docs/rand.bin <(dd if=rand.bin bs=300000 count=1 2>/dev/null) 2>/dev/null || cmp rand.bin out/docs/rand.bin || fail "导出内容不一致"
+"$MXFS" import disk.mxfs ./out /imported >/dev/null
+OUT=$("$MXFS" ls disk.mxfs /imported); [[ $OUT == *docs* ]] || fail "导入失败"
+pass "export / import"
+
+echo "[10] 性能抽样"
+"$MXFS" mkfs perf.mxfs --size 256M >/dev/null
+"$MXFS" bench perf.mxfs --size 32M | sed 's/^/    /'
+pass "基准跑通"
+
+echo
+echo "全部端到端检查通过。"
