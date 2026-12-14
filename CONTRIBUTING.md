@@ -22,6 +22,7 @@ make fuse       # 带 FUSE 挂载的版本（需要 fuse3 / macFUSE）
 ## 提交前自检
 
 - [ ] `make check` 全绿
+- [ ] 动了目录/复制/删除语义时，`make stress SEED=你改的种子 STEPS=200` 全绿（收尾会把整卷导出逐字节比对）
 - [ ] 新增能力有测试；修 bug 先写能复现的测试，再修
 - [ ] 改了磁盘格式 → 同步 `docs/FORMAT.md`，并考虑老镜像怎么办（`version` 只增不改）
 - [ ] 改了命令行 → 同步 `docs/CLI.md` 和 `cmd/mxfs/main.go` 里的 usage 文本

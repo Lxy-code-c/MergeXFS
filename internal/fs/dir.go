@@ -157,6 +157,9 @@ func (fs *FS) Remove(path string) error {
 
 // deleteInode 删除 inode 及其数据/链接内容。
 func (tx *Txn) deleteInode(in *Inode) error {
+	if err := tx.writable(); err != nil {
+		return err
+	}
 	// 目录的 nlink 天生是 2（"." 和父目录里的那一项），且不允许硬链接，
 	// 所以目录被摘除目录项后必须直接删除 inode，不能按 nlink 判断——
 	// 否则每 rm -r 掉一个带子目录的目录就会留下一个孤儿 inode。

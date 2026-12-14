@@ -111,7 +111,23 @@ cmp out/docs/rand.bin <(dd if=rand.bin bs=300000 count=1 2>/dev/null) 2>/dev/nul
 OUT=$("$MXFS" ls disk.mxfs /imported); [[ $OUT == *docs* ]] || fail "导入失败"
 pass "export / import"
 
-echo "[10] 性能抽样"
+echo "[10] 复制（数据块共享）"
+used_kib() {
+	"$MXFS" df "$1" | tail -1 | awk '{print $(NF-4), $(NF-3)}' |
+		python3 -c 'import sys; v, u = sys.stdin.read().split(); f = {"KiB": 1, "MiB": 1024, "GiB": 1024 * 1024}[u]; print(int(float(v) * f))'
+}
+before=$(used_kib disk.mxfs)
+"$MXFS" cp disk.mxfs /docs/rand.bin /docs/copy.bin >/dev/null
+after=$(used_kib disk.mxfs)
+"$MXFS" get disk.mxfs /docs/copy.bin copy.bin >/dev/null
+cmp rand.bin copy.bin || fail "复制出来内容不一致"
+[ $((after - before)) -le 64 ] || fail "复制多占了 $((after - before)) KiB，数据块没有共享"
+"$MXFS" cp disk.mxfs /docs /docs2 -r >/dev/null
+OUT=$("$MXFS" stat disk.mxfs /docs2/soft.txt); [[ $OUT == *符号链接* ]] || fail "递归复制丢了符号链接"
+"$MXFS" cp disk.mxfs /docs/rand.bin /docs/copy.bin >/dev/null 2>&1 && fail "复制到已存在目标竟然成功"
+pass "300 KB 复制只增 $((after - before)) KiB（块共享），内容一致，目标已存在被拒"
+
+echo "[11] 性能抽样"
 "$MXFS" mkfs perf.mxfs --size 256M >/dev/null
 "$MXFS" bench perf.mxfs --size 32M | sed 's/^/    /'
 pass "基准跑通"

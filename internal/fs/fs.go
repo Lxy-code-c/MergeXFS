@@ -26,6 +26,8 @@ type FS struct {
 	// 否则一次写爆盘的失败操作会永久占住这些块（直到下次 GC）。
 	curAlloc []uint64
 
+	ro bool // 以只读方式打开：所有写事务直接拒绝
+
 	// 统计
 	Reads, Writes, DedupHits, CompressedBytes, RawBytes uint64
 	ReplicaHeals                                        uint64
@@ -172,6 +174,7 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 	}
 	dev.SetSealer(fs.sealer)
 	fs.sup = *sup
+	fs.ro = opt.ReadOnly
 	fs.used = newBitset(sup.TotalBlocks)
 	fs.tree = newTreeOn(fs)
 	tr, err := btree.Open(fs, sup.RootPtr)
@@ -213,15 +216,24 @@ func (fs *FS) Dev() disk.BlockIO { return fs.dev }
 type Txn struct {
 	fs   *FS
 	done bool
-	ro   bool
+	ro   bool  // 读事务：共享锁、提交是空操作
+	deny error // 非空表示本事务禁止写入（镜像以 --ro 打开）
 }
 
-// Begin 开始写事务。
+// Begin 开始写事务。镜像以只读方式打开时，事务照常开始，
+// 但任何写操作都会立刻返回 ErrReadOnly。
 func (fs *FS) Begin() *Txn {
 	fs.mu.Lock()
 	fs.curAlloc = fs.curAlloc[:0]
-	return &Txn{fs: fs}
+	tx := &Txn{fs: fs}
+	if fs.ro {
+		tx.deny = fmt.Errorf("%w: 镜像以 --ro 方式打开，不能写入", ErrReadOnly)
+	}
+	return tx
 }
+
+// writable 是写操作的统一闸门。
+func (tx *Txn) writable() error { return tx.deny }
 
 // BeginRead 以读事务方式持锁执行。
 func (fs *FS) BeginRead() *Txn {
@@ -241,6 +253,11 @@ func (tx *Txn) Commit() error {
 		return nil
 	}
 	defer fs.mu.Unlock()
+	if tx.deny != nil {
+		_ = fs.tree.SetRoot(fs.sup.RootPtr)
+		fs.releaseAllocated()
+		return tx.deny
+	}
 
 	root, err := fs.tree.Commit(fs)
 	if err != nil {
@@ -308,10 +325,16 @@ func (tx *Txn) getInode(ino uint64) (*Inode, error) {
 }
 
 func (tx *Txn) putInode(i *Inode) error {
+	if err := tx.writable(); err != nil {
+		return err
+	}
 	return tx.fs.tree.Put(btreeInodeKey(i.Ino), i.encode())
 }
 
 func (tx *Txn) newInode(mode uint32, uid, gid uint32) (*Inode, error) {
+	if err := tx.writable(); err != nil {
+		return nil, err
+	}
 	tx.fs.sup.NextIno++
 	ino := tx.fs.sup.NextIno
 	i := &Inode{
@@ -433,6 +456,9 @@ func validateName(name string) error {
 }
 
 func (tx *Txn) addDirent(dir uint64, e DirEntry) error {
+	if err := tx.writable(); err != nil {
+		return err
+	}
 	if err := validateName(e.Name); err != nil {
 		return err
 	}
@@ -459,6 +485,9 @@ func (tx *Txn) addDirent(dir uint64, e DirEntry) error {
 }
 
 func (tx *Txn) removeDirent(dir uint64, name string) error {
+	if err := tx.writable(); err != nil {
+		return err
+	}
 	h := hashName(name)
 	k := btreeDirentKey(dir, h)
 	v, ok, err := tx.fs.tree.Get(k)

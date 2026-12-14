@@ -118,6 +118,9 @@ func (fs *FS) sameStoredBytes(e *extent, stored []byte) bool {
 
 // writeChunk 写入一个完整 chunk（长度必须为 ChunkSize）。
 func (tx *Txn) writeChunk(ino, chunk uint64, raw []byte) error {
+	if err := tx.writable(); err != nil {
+		return err
+	}
 	fs := tx.fs
 	if len(raw) != ChunkSize {
 		return fmt.Errorf("内部错误：chunk 长度 %d", len(raw))

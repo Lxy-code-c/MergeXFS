@@ -3,6 +3,7 @@ package fs
 import (
 	"bytes"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	mrand "math/rand"
@@ -926,4 +927,226 @@ func TestFsckDetectsAndRepairsOrphan(t *testing.T) {
 	if rep3.Inodes != 1 || rep3.Extents != 0 {
 		t.Fatalf("修复后残留: inodes=%d extents=%d", rep3.Inodes, rep3.Extents)
 	}
+}
+
+// TestCopySharesExtents 复制共享数据块：几乎不占空间，且两边互不影响（CoW）。
+func TestCopySharesExtents(t *testing.T) {
+	f, _ := mkfsMem(t, 1024, FormatOptions{}) // 关掉压缩与去重，专门验证 extent 共享
+	defer f.Close()
+
+	data := make([]byte, 3*ChunkSize+100)
+	for i := range data {
+		data[i] = byte(i % 253)
+	}
+	if err := f.WriteFile("/a", data); err != nil {
+		t.Fatal(err)
+	}
+	_, used1, _ := f.Statfs()
+	if err := f.Copy("/a", "/b", false); err != nil {
+		t.Fatal(err)
+	}
+	_, used2, _ := f.Statfs()
+	// 4 个 chunk ≈ 16 KiB 数据；复制只应增加少量元数据（inode + 4 条 extent + 树节点）
+	if grow := used2 - used1; grow > 24 {
+		t.Fatalf("复制后多占 %d 块，extent 没有被共享", grow)
+	}
+	got, err := f.ReadAll("/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("复制内容不一致")
+	}
+
+	// 覆盖源文件：副本必须保留旧内容（块不可变的直接结果）
+	if err := f.WriteFile("/a", []byte("only-one-chunk")); err != nil {
+		t.Fatal(err)
+	}
+	got, err = f.ReadAll("/b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("改写源文件后，副本内容被带坏了")
+	}
+}
+
+// TestCopyRecursive 目录递归复制：目录、文件、符号链接、权限、xattr 都要还原。
+func TestCopyRecursive(t *testing.T) {
+	f, _ := mkfsMem(t, 2048, FormatOptions{Compress: true, Dedup: true})
+	defer f.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(f.MkdirAll("/d/sub", 0o750))
+	must(f.WriteFile("/d/sub/x.bin", bytes.Repeat([]byte("abc"), 2000)))
+	must(f.WriteFile("/d/h.txt", []byte("hi")))
+	must(f.Symlink("/d/h.txt", "/d/s"))
+	must(f.Chmod("/d/sub/x.bin", 0o600))
+	must(f.SetXattr("/d/h.txt", "user.k", []byte("v")))
+
+	if err := f.Copy("/d", "/d2", false); err == nil {
+		t.Fatal("目录复制未加 recursive 竟然成功")
+	}
+	must(f.Copy("/d", "/d2", true))
+
+	got, err := f.ReadAll("/d2/sub/x.bin")
+	must(err)
+	if !bytes.Equal(got, bytes.Repeat([]byte("abc"), 2000)) {
+		t.Fatal("递归复制的内容不一致")
+	}
+	in, err := f.Stat("/d2/sub/x.bin")
+	must(err)
+	if in.Mode&0o777 != 0o600 {
+		t.Fatalf("权限没复制：%o", in.Mode&0o777)
+	}
+	target, err := f.Readlink("/d2/s")
+	must(err)
+	if target != "/d/h.txt" {
+		t.Fatalf("符号链接目标不对：%q", target)
+	}
+	xv, err := f.GetXattr("/d2/h.txt", "user.k")
+	must(err)
+	if string(xv) != "v" {
+		t.Fatalf("xattr 没复制：%q", xv)
+	}
+	if err := f.Copy("/d", "/d2", true); err == nil {
+		t.Fatal("复制到已存在目标竟然成功")
+	}
+	rep, err := f.Fsck(false)
+	must(err)
+	if !rep.OK() {
+		t.Fatalf("复制后体检失败: %v", rep.Errors)
+	}
+}
+
+// TestCopyGuards 复制自身的边界：进自己子树、空文件、稀疏文件、硬链接计数。
+func TestCopyGuards(t *testing.T) {
+	f, _ := mkfsMem(t, 1024, FormatOptions{Dedup: true, Compress: true})
+	defer f.Close()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(f.MkdirAll("/d/sub", 0o755))
+	must(f.WriteFile("/d/sub/h", []byte("hi")))
+	// 进自己的子树会边遍历边写，永不停手——必须直接拒绝，而不是靠超时
+	if err := f.Copy("/d", "/d/sub/inside", true); err == nil {
+		t.Fatal("把目录复制进自己子树竟然成功")
+	}
+	if err := f.Copy("/", "/rootcopy", true); err == nil {
+		t.Fatal("复制根目录竟然成功")
+	}
+	if err := f.Copy("/d", "/d", true); err == nil {
+		t.Fatal("把目录复制成自己竟然成功")
+	}
+	if _, err := f.Stat("/d/sub/inside"); err == nil {
+		t.Fatal("被拒绝的复制留下了残留")
+	}
+
+	// 空文件：没有 extent，复制后仍是 0 字节且可读
+	must(f.WriteFile("/empty", nil))
+	must(f.Copy("/empty", "/empty2", false))
+	if in, err := f.Stat("/empty2"); err != nil || in.Size != 0 {
+		t.Fatalf("空文件复制异常: %v %+v", err, in)
+	}
+	// 稀疏文件：空洞复制过去仍不占块
+	must(f.WriteFile("/sparse", make([]byte, ChunkSize*3)))
+	must(f.Copy("/sparse", "/sparse2", false))
+	got, err := f.ReadAll("/sparse2")
+	must(err)
+	if len(got) != ChunkSize*3 {
+		t.Fatalf("稀疏文件复制后大小 %d", len(got))
+	}
+	// 硬链接的源：复制得到的是新 inode，链接数回到 1
+	must(f.Link("/d/sub/h", "/d/sub/h2"))
+	must(f.Copy("/d/sub/h", "/solo", false))
+	in, err := f.Stat("/solo")
+	must(err)
+	if in.Nlink != 1 {
+		t.Fatalf("复制硬链接文件后链接数应为 1，实际 %d", in.Nlink)
+	}
+}
+
+// TestCopyThenDeleteSource 删掉源、跑 GC 之后副本必须完好（GC 只看可达性）。
+func TestCopyThenDeleteSource(t *testing.T) {
+	f, dev := mkfsMem(t, 1024, FormatOptions{})
+	data := bytes.Repeat([]byte("payload"), 5000)
+	if err := f.WriteFile("/a.bin", data); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Copy("/a.bin", "/b.bin", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Remove("/a.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.GC(); err != nil {
+		t.Fatal(err)
+	}
+	f2 := reopen(t, dev, "")
+	defer f2.Close()
+	got, err := f2.ReadAll("/b.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatal("GC 之后副本内容被回收或改坏")
+	}
+	rep, err := f2.Fsck(false)
+	if err != nil || !rep.OK() {
+		t.Fatalf("复制+删源后体检失败: %v %v", err, rep.Errors)
+	}
+}
+
+// TestReadOnlyRejectsWrites 以只读方式打开时，任何写操作都必须立刻报错，且盘上不留痕迹。
+func TestReadOnlyRejectsWrites(t *testing.T) {
+	f, dev := mkfsMem(t, 512, FormatOptions{})
+	if err := f.WriteFile("/keep.txt", []byte("original")); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	ro := reopenRO(t, dev)
+	if err := ro.WriteFile("/keep.txt", []byte("changed")); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("只读卷写入没有报 ErrReadOnly，而是 %v", err)
+	}
+	if err := ro.Remove("/keep.txt"); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("只读卷删除没有报 ErrReadOnly，而是 %v", err)
+	}
+	if err := ro.MkdirAll("/new", 0o755); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("只读卷建目录没有报 ErrReadOnly，而是 %v", err)
+	}
+	if err := ro.Copy("/keep.txt", "/dup.txt", false); !errors.Is(err, ErrReadOnly) {
+		t.Fatalf("只读卷复制没有报 ErrReadOnly，而是 %v", err)
+	}
+	// 读不受影响
+	if got, err := ro.ReadAll("/keep.txt"); err != nil || string(got) != "original" {
+		t.Fatalf("只读卷读取异常: %v %q", err, got)
+	}
+	ro.Close()
+
+	rw := reopen(t, dev, "")
+	defer rw.Close()
+	got, err := rw.ReadAll("/keep.txt")
+	if err != nil || string(got) != "original" {
+		t.Fatalf("只读期间的写竟然落盘了: %v %q", err, got)
+	}
+	if _, err := rw.Stat("/new"); err == nil {
+		t.Fatal("只读期间建的目录竟然落盘了")
+	}
+}
+
+func reopenRO(t *testing.T, dev disk.BlockIO) *FS {
+	t.Helper()
+	f, err := Open(dev, OpenOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatalf("只读打开失败: %v", err)
+	}
+	return f
 }

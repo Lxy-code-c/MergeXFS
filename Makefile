@@ -3,7 +3,7 @@ GO      ?= go
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build fuse check test race bench e2e clean dist
+.PHONY: all build fuse check test race bench e2e stress clean dist
 
 all: build
 
@@ -30,6 +30,12 @@ e2e: build
 
 bench: build
 	./tests/bench.sh
+
+# 随机压测：默认 1 个种子 200 步，可用 SEED/STEPS 调整
+SEED ?= 1
+STEPS ?= 200
+stress: build
+	python3 tests/stress.py $(SEED) $(STEPS)
 
 dist:
 	./scripts/build-all.sh

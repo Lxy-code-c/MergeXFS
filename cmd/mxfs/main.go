@@ -31,6 +31,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs get  <镜像> <路径> <本地文件>
   mxfs mkdir <镜像> <路径> [-p]
   mxfs rm   <镜像> <路径> [-r]
+  mxfs cp   <镜像> <源> <目标> [-r]     # 复制（数据块共享，几乎不占空间）
   mxfs mv   <镜像> <旧路径> <新路径>
   mxfs chmod <镜像> <路径> <八进制权限>
   mxfs link <镜像> <已存在路径> <新路径>
@@ -85,6 +86,8 @@ func main() {
 		err = withFS(args, cmdMkdir)
 	case "rm":
 		err = withFS(args, cmdRm)
+	case "cp":
+		err = withFS(args, cmdCp)
 	case "mv":
 		err = withFS(args, cmdMv)
 	case "chmod":
@@ -594,6 +597,27 @@ func cmdRm(f *fs.FS, args []string) error {
 		}
 	}
 	return f.Remove(rest[0])
+}
+
+func cmdCp(f *fs.FS, args []string) error {
+	recursive := false
+	var pos []string
+	for _, a := range args {
+		if a == "-r" || a == "-R" {
+			recursive = true
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) < 2 {
+		return fmt.Errorf("用法: mxfs cp <镜像> <源> <目标> [-r]")
+	}
+	start := time.Now()
+	if err := f.Copy(pos[0], pos[1], recursive); err != nil {
+		return err
+	}
+	fmt.Printf("已复制 %s -> %s，耗时 %s\n", pos[0], pos[1], time.Since(start).Round(time.Millisecond))
+	return nil
 }
 
 func cmdMv(f *fs.FS, args []string) error {

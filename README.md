@@ -52,6 +52,7 @@ $ mxfs put disk.mxfs 备份.tar /backup/2026.tar
 | 写时复制（CoW） | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ |
 | 快照 | ✅ O(1) | 有限（VSS） | ❌ | ❌（reflink） | ✅ | ✅ | ✅ | ❌ |
 | 快照回滚 | ✅ | 有限 | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ |
+| 块共享复制（reflink） | ✅ `cp` | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ | ❌ |
 | 块级去重 | ✅ | ✅（Server） | ❌ | ❌ | ❌ | ✅（需工具） | ✅ | ❌ |
 | 透明压缩 | ✅ deflate | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ❌ |
 | 端到端校验和 | ✅ 每块 | ❌（仅元数据） | ❌（仅元数据） | ❌（仅元数据） | ❌ | ✅ | ✅ | ❌ |
@@ -138,11 +139,14 @@ mxfs put vault.mxfs secret.txt /secret.txt
 # 1) 直接命令行读写（Windows 上用 mxfs.exe，完全一样）
 mxfs ls D:\disk.mxfs / -l
 
-# 2) 投影成普通目录（Windows 无 WinFsp 时最实用）
+# 2) 复制（块共享，几乎不占空间）
+mxfs cp disk.mxfs /big.iso /big-copy.iso
+
+# 3) 投影成普通目录（Windows 无 WinFsp 时最实用）
 mxfs export disk.mxfs D:\导出目录
 mxfs import disk.mxfs D:\导入目录 /from-pc
 
-# 3) FUSE 挂载（Linux/macOS，拿到真正的 POSIX 路径）
+# 4) FUSE 挂载（Linux/macOS，拿到真正的 POSIX 路径）
 mxfs mount disk.mxfs /mnt/mergexfs
 ```
 
@@ -205,8 +209,9 @@ mxfs mount disk.mxfs /mnt/mergexfs
 go test ./...                 # 全部（约 4 秒）
 go test ./internal/btree -v   # B+ 树：随机操作对拍 + 提交重开 + 范围扫描 + 深层分裂
 go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密 / 自愈 / 掉电重放 / GC / 扩容
-./tests/e2e.sh                # 命令行端到端演练（10 步，会打印真实数据）
+./tests/e2e.sh                # 命令行端到端演练（11 步，会打印真实数据）
 ./tests/bench.sh              # 只跑性能基准
+make stress SEED=3 STEPS=200  # 随机压测：随机 put/cp/cp -r/rm/mv，收尾导出整卷逐字节比对
 ./examples/tour.sh            # 五分钟体验脚本（演示 + 讲解）
 ```
 
