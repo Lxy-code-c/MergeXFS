@@ -15,5 +15,7 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 wi
     go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
     -o "$OUT/$name$ext" ./cmd/mxfs
 done
+# 校验和随产物一起发，下载后可直接核对
+( cd "$OUT" && { command -v sha256sum >/dev/null && sha256sum mxfs-* || shasum -a 256 mxfs-*; } > SHA256SUMS )
 echo "--- 产物 ---"
 ls -lh "$OUT"
