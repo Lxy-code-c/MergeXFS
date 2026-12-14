@@ -96,9 +96,9 @@ OUT=$("$MXFS" fsck corrupt.mxfs 2>&1 || true); [[ $OUT == *损坏* || $OUT == *�
 pass "损坏被读取路径与 fsck 同时检出"
 
 echo "[8] 加密"
-MXFS_PASS=abc "$MXFS" mkfs enc.mxfs --size 8M --pass abc >/dev/null
-MXFS_PASS=abc "$MXFS" put enc.mxfs v1.txt /s.txt >/dev/null
-[ "$(MXFS_PASS=abc "$MXFS" cat enc.mxfs /s.txt)" = "v1" ] || fail "加密卷读写失败"
+MXFS_PASS=abc12345 "$MXFS" mkfs enc.mxfs --size 8M --pass abc12345 >/dev/null
+MXFS_PASS=abc12345 "$MXFS" put enc.mxfs v1.txt /s.txt >/dev/null
+[ "$(MXFS_PASS=abc12345 "$MXFS" cat enc.mxfs /s.txt)" = "v1" ] || fail "加密卷读写失败"
 MXFS_PASS=wrong "$MXFS" cat enc.mxfs /s.txt >/dev/null 2>&1 && fail "错误口令竟然打开成功"
 "$MXFS" cat enc.mxfs /s.txt >/dev/null 2>&1 && fail "无口令竟然打开成功"
 grep -q '^v1$' enc.mxfs && fail "镜像中出现明文"

@@ -13,7 +13,7 @@
 - 大文件不吃内存：读写在 CLI 侧是流式的，190 MiB 文件导入时峰值内存 33 MB
 - 崩溃一致性：用"按写操作前缀重放"的方式，对**每一个可能的掉电点**都验证过（详见下文）
 
-仓库：<https://github.com/Lxy-code-c/MergeXFS> · 六平台二进制见 [最新 Release](https://github.com/Lxy-code-c/MergeXFS/releases/latest) · 全部命令见 [docs/CLI.md](docs/CLI.md)
+仓库：<https://github.com/Lxy-code-c/MergeXFS> · 六平台二进制见 [最新 Release](https://github.com/Lxy-code-c/MergeXFS/releases/latest) · 全部命令见 [docs/CLI.md](docs/CLI.md)，异常路径的审计矩阵见 [docs/AUDIT.md](docs/AUDIT.md)
 
 ```
 $ mxfs mkfs disk.mxfs --size 64G --label 归档卷
@@ -127,7 +127,7 @@ mxfs snap disk.mxfs rm 1 && mxfs gc disk.mxfs
 ### 加密
 
 ```bash
-mxfs mkfs vault.mxfs --size 4G --pass '口令'
+mxfs mkfs vault.mxfs --size 4G --pass '至少八位的口令'
 export MXFS_PASS='口令'                   # 或者每条命令加 --pass
 mxfs put vault.mxfs secret.txt /secret.txt
 ```
@@ -212,6 +212,7 @@ go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密
 ./tests/e2e.sh                # 命令行端到端演练（11 步，会打印真实数据）
 ./tests/bench.sh              # 只跑性能基准
 make stress SEED=3 STEPS=200  # 随机压测：随机 put/cp/cp -r/rm/mv，收尾导出整卷逐字节比对
+make audit                    # 全量行为审计：42 项异常路径 + 坏镜像 + 边界参数，一次报全部问题
 ./examples/tour.sh            # 五分钟体验脚本（演示 + 讲解）
 ```
 

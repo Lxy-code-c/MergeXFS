@@ -236,14 +236,7 @@ func (fs *FS) Rename(oldPath, newPath string) error {
 	// 目标已存在则覆盖（目录必须为空）
 	if old, err := tx.lookup(npin.Ino, nname); err == nil {
 		if old.IsDir() {
-			ents, err := tx.getDirents(old.Ino)
-			if err != nil {
-				return err
-			}
-			if len(ents) > 0 {
-				return ErrNotEmpty
-			}
-			npin.Nlink--
+			return fmt.Errorf("%w: 目标是已存在的目录 %s（要放进去就写 /目录/名字）", ErrExists, newPath)
 		}
 		if err := tx.deleteInode(old); err != nil {
 			return err

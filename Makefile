@@ -3,7 +3,7 @@ GO      ?= go
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
-.PHONY: all build fuse check test race bench e2e stress clean dist
+.PHONY: all build fuse check test race bench e2e stress audit clean dist
 
 all: build
 
@@ -24,6 +24,7 @@ check:
 	$(GO) vet ./...
 	$(GO) test ./... -count=1
 	$(MAKE) e2e
+	$(MAKE) audit
 
 e2e: build
 	./tests/e2e.sh
@@ -36,6 +37,10 @@ SEED ?= 1
 STEPS ?= 200
 stress: build
 	python3 tests/stress.py $(SEED) $(STEPS)
+
+# 全量行为审计：每个子命令的异常路径 + 坏镜像 + 边界参数，一次报全部问题
+audit: build
+	python3 tests/audit.py
 
 dist:
 	./scripts/build-all.sh

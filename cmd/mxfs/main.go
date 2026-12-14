@@ -9,7 +9,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,7 +43,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs gc   <镜像>
   mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
   mxfs grow <镜像> <新大小>
-  mxfs export <镜像> <本地目录>          # 把文件系统内容导出为普通目录（跨平台可访问）
+  mxfs export <镜像> <本地目录> [-f]     # 导出为普通目录（默认要求目标为空，-f 合并覆盖）
   mxfs import <镜像> <本地目录> <目标路径> # 把普通目录导入文件系统
   mxfs bench <镜像> [--size 64M]
   mxfs mount <镜像> <挂载点>              # 需要 -tags fuse 构建
@@ -195,6 +194,18 @@ func cmdMkfs(args []string) error {
 		return fmt.Errorf("用法: mxfs mkfs <镜像> --size 64M")
 	}
 	path := fl.Arg(0)
+	if *replicas != 1 && *replicas != 2 {
+		return fmt.Errorf("--replicas 只能是 1 或 2（当前 %d）", *replicas)
+	}
+	if *pass != "" && len(*pass) < 8 {
+		return fmt.Errorf("口令至少 8 个字符（当前 %d）——短口令挡不住暴力破解", len(*pass))
+	}
+	if len(*label) > 32 {
+		return fmt.Errorf("卷标最长 32 字节（当前 %d）", len(*label))
+	}
+	if strings.ContainsRune(*label, 0) {
+		return fmt.Errorf("卷标不能包含 NUL")
+	}
 	bytes, err := parseSize(*size)
 	if err != nil {
 		return err
@@ -343,11 +354,22 @@ func safeName(name string) bool {
 			return false
 		}
 	}
-	// Windows 上还有额外非法字符，跨平台导出时一并避开。
-	if runtime.GOOS == "windows" && strings.ContainsAny(name, `\:*?"<>|`) {
-		return false
-	}
 	return true
+}
+
+// exportName 把卷内名字转成各系统都能落地的名字：Windows 非法字符、控制字符
+// 和 % 本身转义成 %XX，这样"导出的目录拷到 Windows"不会出现建不出来的文件。
+func exportName(name string) string {
+	var b strings.Builder
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c < 0x20 || c == 0x7f || strings.IndexByte(`\:*?"<>|%`, c) >= 0 {
+			fmt.Fprintf(&b, "%%%02X", c)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 func humanBytes(b int64) string {
@@ -499,7 +521,10 @@ func cmdPut(f *fs.FS, args []string) error {
 	local, target := args[0], args[1]
 	fh, err := os.Open(local)
 	if err != nil {
-		return err
+		if os.IsNotExist(err) {
+			return fmt.Errorf("本地文件不存在: %s", local)
+		}
+		return fmt.Errorf("读取本地文件 %s: %w", local, err)
 	}
 	defer fh.Close()
 	if st, err := fh.Stat(); err == nil && st.IsDir() {
@@ -575,6 +600,9 @@ func cmdRm(f *fs.FS, args []string) error {
 		return fmt.Errorf("拒绝删除根目录")
 	}
 	if !recursive {
+		if in, err := f.Stat(rest[0]); err == nil && in.IsDir() {
+			return fmt.Errorf("%w: %s 是目录，需要 -r", fs.ErrIsDir, rest[0])
+		}
 		return f.Remove(rest[0])
 	}
 	// 带 -r 时先判断类型：文件直接删，目录才需要先深后浅地遍历，
@@ -844,10 +872,25 @@ func cmdGrow(args []string) error {
 }
 
 func cmdExport(f *fs.FS, args []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("用法: mxfs export <镜像> <本地目录>")
+	force := false
+	var rest []string
+	for _, a := range args {
+		if a == "-f" || a == "--force" {
+			force = true
+			continue
+		}
+		rest = append(rest, a)
 	}
-	dst := args[0]
+	if len(rest) < 1 {
+		return fmt.Errorf("用法: mxfs export <镜像> <本地目录> [-f]")
+	}
+	dst := rest[0]
+	// 非空目录默认拒绝：导出会覆盖同名文件，别把用户自己的东西冲掉
+	if !force {
+		if ents, err := os.ReadDir(dst); err == nil && len(ents) > 0 {
+			return fmt.Errorf("目标目录非空（%d 项），加 -f 才会合并覆盖: %s", len(ents), dst)
+		}
+	}
 	var walk func(path, local string) error
 	walk = func(path, local string) error {
 		if err := os.MkdirAll(local, 0o755); err != nil {
@@ -864,8 +907,9 @@ func cmdExport(f *fs.FS, args []string) error {
 				fmt.Fprintf(os.Stderr, "警告: 跳过非法文件名 %q\n", e.Name)
 				continue
 			}
+			name := exportName(e.Name) // "a:b" 这类在 Windows 建不出来的名字按 %3A 转义
 			fp := strings.TrimSuffix(path, "/") + "/" + e.Name
-			lp := filepath.Join(local, e.Name)
+			lp := filepath.Join(local, name)
 			in, err := f.Stat(fp)
 			if err != nil {
 				return err

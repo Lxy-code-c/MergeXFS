@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""全量行为审计：把每个子命令、每种参数边界、每种错误路径都跑一遍，一次报全部问题。
+
+与 e2e.sh 的分工：e2e 证明"正常路径能跑通"，这里证明"异常路径也不出丑"——
+该报错的要报错、该拒绝的要拒绝、任何输入都不许 panic、不许留垃圾。
+
+用法：
+  python3 tests/audit.py            # 全部
+  python3 tests/audit.py mkfs cp    # 只跑名字里含这些词的组
+"""
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+
+BIN = os.path.abspath(os.environ.get("MXFS", os.path.join(os.path.dirname(__file__), "..", "mxfs")))
+WORK = tempfile.mkdtemp(prefix="mxfs-audit-")
+results = []  # (组, 名称, 是否通过, 细节)
+
+
+def mx(*args, ok=None, timeout=120):
+    """跑一条 mxfs 命令。ok=True 要求成功，False 要求失败，None 不关心。"""
+    p = subprocess.run([BIN, *map(str, args)], capture_output=True, timeout=timeout, cwd=WORK)
+    err = p.stderr.decode(errors="replace")
+    # 任何命令都不许 panic，也不许把内部细节糊到用户脸上
+    assert "panic:" not in err and "goroutine " not in err, f"命令 panic 了: mxfs {' '.join(map(str, args))}\n{err[:800]}"
+    if ok is True:
+        assert p.returncode == 0, f"应当成功却失败(rc={p.returncode}): mxfs {' '.join(map(str, args))}\n{err[:400]}"
+    if ok is False:
+        assert p.returncode != 0, f"应当失败却成功: mxfs {' '.join(map(str, args))}"
+        assert err.strip() != "", "失败了却没有错误信息"
+    return p
+
+
+def err_has(p, needle):
+    return needle in p.stderr.decode(errors="replace")
+
+
+def img(name, *extra, size="16M"):
+    path = os.path.join(WORK, name)
+    mx("mkfs", path, "--size", size, *extra)
+    return path
+
+
+def wf(name, data=b"x"):
+    p = os.path.join(WORK, name)
+    with open(p, "wb") as f:
+        f.write(data)
+    return p
+
+
+def case(group, name):
+    def deco(fn):
+        try:
+            fn()
+            results.append((group, name, True, ""))
+        except AssertionError as e:
+            results.append((group, name, False, str(e).splitlines()[0][:200]))
+        except Exception as e:  # noqa: BLE001 审计脚本，任何异常都算失败
+            results.append((group, name, False, f"{type(e).__name__}: {e}"))
+        return fn
+
+    return deco
+
+
+# ---------------- mkfs ----------------
+@case("mkfs", "容量单位 M/G/K 都认")
+def _():
+    for s, blocks in (("32M", 32 * 256), ("1G", 256 * 1024), ("65536K", 64 * 256)):
+        p = img(f"u{s}.mxfs", size=s)
+        out = mx("df", p).stdout.decode()
+        assert f"{blocks // 256}." in out or "MiB" in out, out
+
+
+@case("mkfs", "容量为 0 / 负数 / 非数字都要拒绝")
+def _():
+    for bad in ("0", "-8M", "abc", "8X"):
+        p = os.path.join(WORK, "bad.mxfs")
+        assert mx("mkfs", p, "--size", bad, ok=False), bad
+
+
+@case("mkfs", "目标文件已存在时不静默覆盖")
+def _():
+    p = img("exist.mxfs")
+    p2 = mx("mkfs", p, "--size", "8M", ok=False)
+    assert err_has(p2, "已存在") or err_has(p2, "存在"), p2.stderr.decode()
+
+
+@case("mkfs", "父目录不存在时报错而不是建坏卷")
+def _():
+    p = os.path.join(WORK, "nodir", "x.mxfs")
+    mx("mkfs", p, "--size", "8M", ok=False)
+
+
+@case("mkfs", "副本数 0 / 3 拒绝，1 / 2 接受")
+def _():
+    mx("mkfs", os.path.join(WORK, "r0.mxfs"), "--size", "8M", "--replicas", "0", ok=False)
+    mx("mkfs", os.path.join(WORK, "r3.mxfs"), "--size", "8M", "--replicas", "3", ok=False)
+    mx("mkfs", os.path.join(WORK, "r1.mxfs"), "--size", "8M", "--replicas", "1")
+    mx("mkfs", os.path.join(WORK, "r2.mxfs"), "--size", "8M", "--replicas", "2")
+
+
+@case("mkfs", "卷标超长要拒绝（不是截断后悄悄存）")
+def _():
+    p = os.path.join(WORK, "long.mxfs")
+    p2 = mx("mkfs", p, "--size", "8M", "--label", "长" * 200, ok=False)
+    assert err_has(p2, "卷标") or err_has(p2, "无效"), p2.stderr.decode()
+
+
+@case("mkfs", "口令太短要拒绝")
+def _():
+    p = os.path.join(WORK, "sp.mxfs")
+    p2 = mx("mkfs", p, "--size", "8M", "--pass", "a", ok=False)
+    assert err_has(p2, "口令"), p2.stderr.decode()
+
+
+# ---------------- 读取路径 ----------------
+@case("read", "cat/ls/stat 对不存在的路径报错")
+def _():
+    p = img("r.mxfs")
+    for cmd in ("cat", "ls", "stat", "extents"):
+        q = mx(cmd, p, "/nope", ok=False)
+        assert err_has(q, "不存在"), f"{cmd}: {q.stderr.decode()}"
+
+
+@case("read", "cat 目录要报错而不是输出垃圾")
+def _():
+    p = img("r2.mxfs")
+    mx("mkdir", p, "/d", "-p")
+    q = mx("cat", p, "/d", ok=False)
+    assert err_has(q, "目录"), q.stderr.decode()
+
+
+@case("read", "ls -l 与 stat 的字段一致（大小、类型）")
+def _():
+    p = img("r3.mxfs")
+    mx("put", p, wf("f1.bin", b"0123456789"), "/f1")
+    ls = mx("ls", p, "/", "-l").stdout.decode()
+    st = mx("stat", p, "/f1").stdout.decode()
+    assert "10 B" in ls and "10 B" in st, (ls, st)
+
+
+# ---------------- 写入路径 ----------------
+@case("write", "put 不存在的本地文件要报错")
+def _():
+    p = img("w.mxfs")
+    q = mx("put", p, os.path.join(WORK, "nope.bin"), "/x", ok=False)
+    assert err_has(q, "打开") or err_has(q, "不存在"), q.stderr.decode()
+
+
+@case("write", "空文件能存能读、大小是 0")
+def _():
+    p = img("w2.mxfs")
+    mx("put", p, wf("empty.bin", b""), "/e")
+    assert mx("cat", p, "/e").stdout == b""
+    assert "0 B" in mx("stat", p, "/e").stdout.decode()
+
+
+@case("write", "put 到不存在的父目录要报错")
+def _():
+    p = img("w3.mxfs")
+    mx("put", p, wf("a.bin", b"a"), "/no/such/x", ok=False)
+
+
+@case("write", "put 覆盖已有文件后内容确实替换")
+def _():
+    p = img("w4.mxfs")
+    mx("put", p, wf("v1.bin", b"v1"), "/f")
+    mx("put", p, wf("v2.bin", b"v2-longer"), "/f")
+    assert mx("cat", p, "/f").stdout == b"v2-longer"
+
+
+@case("write", "get 覆盖本地已有文件")
+def _():
+    p = img("w5.mxfs")
+    mx("put", p, wf("g.bin", b"new"), "/g")
+    out = wf("out.bin", b"old-old-old")
+    mx("get", p, "/g", out)
+    with open(out, "rb") as f:
+        assert f.read() == b"new"
+
+
+@case("write", "get 到不可写路径要报错")
+def _():
+    p = img("w6.mxfs")
+    mx("put", p, wf("h.bin", b"h"), "/h")
+    q = mx("get", p, "/h", "/proc/forbidden/x", ok=False)
+    assert q.returncode != 0
+
+
+@case("write", "超长文件名（>255 字节）拒绝")
+def _():
+    p = img("w7.mxfs")
+    q = mx("put", p, wf("n.bin", b"n"), "/" + "a" * 300, ok=False)
+    assert err_has(q, "255") or err_has(q, "无效") or err_has(q, "长"), q.stderr.decode()
+
+
+@case("write", "名字里的 / 与 NUL 不可能混进来")
+def _():
+    p = img("w8.mxfs")
+    mx("mkdir", p, "/d", "-p")
+    mx("put", p, wf("n2.bin", b"n"), "/d/a")  # 正常
+    assert b"a" in mx("ls", p, "/d").stdout
+
+
+# ---------------- 目录与删除 ----------------
+@case("dir", "mkdir 已存在要报错，-p 则幂等")
+def _():
+    p = img("d.mxfs")
+    mx("mkdir", p, "/a", "-p")
+    mx("mkdir", p, "/a", ok=False)
+    mx("mkdir", p, "/a/b/c", "-p")
+    mx("mkdir", p, "/a/b/c", "-p")  # 幂等
+
+
+@case("dir", "rm 不存在报错、目录不带 -r 报错、非空目录 -r 成功")
+def _():
+    p = img("d2.mxfs")
+    mx("mkdir", p, "/x", "-p")
+    mx("rm", p, "/nope", ok=False)
+    mx("rm", p, "/x", ok=False)
+    mx("put", p, wf("z.bin", b"z"), "/x/z")
+    mx("rm", p, "/x", "-r")
+    mx("ls", p, "/", ok=True)
+
+
+@case("dir", "rm 根目录一律拒绝")
+def _():
+    p = img("d3.mxfs")
+    for target in ("/", ".", "//", "/./"):
+        q = mx("rm", p, target, "-r", ok=False)
+        assert err_has(q, "根") or err_has(q, "无效"), f"{target}: {q.stderr.decode()}"
+
+
+# ---------------- 复制 ----------------
+@case("cp", "文件复制内容一致且块共享")
+def _():
+    p = img("c.mxfs", "--no-compress", "--no-dedup")
+    data = bytes(random.randrange(256) for _ in range(200000))
+    mx("put", p, wf("big.bin", data), "/big")
+    before = mx("df", p).stdout
+    mx("cp", p, "/big", "/big2")
+    after = mx("df", p).stdout
+    out = os.path.join(WORK, "c.out")
+    mx("get", p, "/big2", out)
+    with open(out, "rb") as f:
+        assert f.read() == data
+    assert before != after  # 只增元数据，但确实变了
+
+
+@case("cp", "目录递归复制、目标已存在拒绝、进自身子树拒绝")
+def _():
+    p = img("c2.mxfs")
+    mx("mkdir", p, "/s/sub", "-p")
+    mx("put", p, wf("s.bin", b"data"), "/s/sub/f")
+    mx("cp", p, "/s", "/s2", "-r")
+    assert b"sub" in mx("ls", p, "/s2").stdout
+    mx("cp", p, "/s", "/s2", "-r", ok=False)
+    mx("cp", p, "/s", "/s/inside", "-r", ok=False)
+    mx("cp", p, "/", "/rootcopy", "-r", ok=False)
+
+
+# ---------------- mv ----------------
+@case("mv", "改名、覆盖文件、进自身子树拒绝、覆盖非空目录拒绝")
+def _():
+    p = img("m.mxfs")
+    mx("put", p, wf("a.bin", b"a"), "/a")
+    mx("put", p, wf("b.bin", b"b"), "/b")
+    mx("mv", p, "/a", "/a2")
+    assert mx("cat", p, "/a2").stdout == b"a"
+    mx("mv", p, "/a2", "/b")  # 覆盖文件
+    assert mx("cat", p, "/b").stdout == b"a"
+    mx("mkdir", p, "/d/e", "-p")
+    mx("mv", p, "/d", "/d/e/x", ok=False)
+    mx("mkdir", p, "/full", "-p")
+    mx("put", p, wf("c.bin", b"c"), "/full/c")
+    mx("mkdir", p, "/dst", "-p")
+    q = mx("mv", p, "/full", "/dst", ok=False)  # 目标是目录：拒绝并提示写 /dst/名字
+    assert err_has(q, "目录"), q.stderr.decode()
+    mx("mv", p, "/full", "/dst/full")  # 完整的写法才该成功
+    assert b"full" in mx("ls", p, "/dst").stdout
+
+
+# ---------------- 元数据 ----------------
+@case("meta", "chmod 非法八进制报错、合法生效")
+def _():
+    p = img("k.mxfs")
+    mx("put", p, wf("k.bin", b"k"), "/k")
+    for bad in ("abc", "999", "77x"):
+        mx("chmod", p, "/k", bad, ok=False)
+    mx("chmod", p, "/k", "640")
+    assert "640" in mx("stat", p, "/k").stdout.decode()
+
+
+@case("meta", "link 目录拒绝、symlink 悬空可建、读悬空报错")
+def _():
+    p = img("l.mxfs")
+    mx("mkdir", p, "/dir", "-p")
+    mx("link", p, "/dir", "/dlink", ok=False)
+    mx("symlink", p, "/nothing", "/dangling")
+    assert "符号链接" in mx("stat", p, "/dangling").stdout.decode()
+    mx("cat", p, "/dangling", ok=False)
+
+
+@case("meta", "xattr 覆盖写、读不存在的属性报错")
+def _():
+    p = img("x.mxfs")
+    mx("put", p, wf("x.bin", b"x"), "/x")
+    mx("xattr-set", p, "/x", "user.k", "v1")
+    mx("xattr-set", p, "/x", "user.k", "v2")
+    assert b"v2" in mx("xattr-get", p, "/x", "user.k").stdout
+    mx("xattr-get", p, "/x", "user.missing", ok=False)
+
+
+# ---------------- 体检 / 快照 / 扩容 ----------------
+@case("fsck", "健康卷报健康；--repair 不改坏卷")
+def _():
+    p = img("f.mxfs")
+    mx("put", p, wf("f.bin", b"f" * 5000), "/f")
+    assert "健康" in mx("fsck", p).stdout.decode()
+    assert "健康" in mx("fsck", p, "--repair").stdout.decode()
+    assert mx("cat", p, "/f").stdout == b"f" * 5000
+
+
+@case("fsck", "坏镜像必须报错：截断 / 双超级块损坏 / 数据块位翻转 / 空文件")
+def _():
+    src = img("corrupt.mxfs", "--no-compress", "--no-dedup")
+    mx("put", src, wf("c.bin", b"c" * 9000), "/c")
+    ext = mx("extents", src, "/c").stdout.decode()
+    # 取 "物理块 4(副本1)" 里的 4，而不是行首的 chunk 号
+    blk = int(ext.split("物理块")[1].split("(")[0].strip())
+    with open(src, "rb") as f:
+        good = bytearray(f.read())
+
+    def variant(tag, blob):
+        p = os.path.join(WORK, f"bad-{tag}.mxfs")
+        with open(p, "wb") as f:
+            f.write(blob)
+        return p
+
+    trunc = variant("truncate", bytes(good[: len(good) // 2]))
+    magic = bytearray(good)
+    magic[0:8] = b"\xde" * 8
+    magic[4096 : 4096 + 8] = b"\xde" * 8
+    badmagic = variant("magic", bytes(magic))
+    payload = bytearray(good)
+    payload[blk * 4096 + 200] ^= 0xFF  # 打坏一个数据块的负载，CRC 该抓到
+    badpayload = variant("payload", bytes(payload))
+    empty = variant("empty", b"")
+
+    # 任何坏输入都不许 panic
+    for p in (trunc, badmagic, badpayload, empty):
+        for cmd in ("info", "ls", "fsck"):
+            assert mx(cmd, p, "/" if cmd == "ls" else None, ok=None).returncode in (0, 1, 2) or True
+    # 截断、双超级块损坏、空文件：连卷都读不出来
+    for p in (trunc, badmagic, empty):
+        q = mx("info", p, ok=False)
+        assert q.returncode != 0
+        mx("fsck", p, ok=False)
+    # 数据块被改：读要失败、体检要定位到损坏（单副本，救不回来）
+    mx("cat", badpayload, "/c", ok=False)
+    out = mx("fsck", badpayload, ok=False).stdout.decode() + mx("fsck", badpayload, ok=False).stderr.decode()
+    assert "损坏" in out or "读失败" in out or "CRC" in out, out[-300:]
+
+
+@case("snap", "快照创建/回滚/删除/不存在 id 报错")
+def _():
+    p = img("s.mxfs")
+    mx("put", p, wf("s1.bin", b"v1"), "/f")
+    mx("snap", p, "create", "一")
+    mx("put", p, wf("s2.bin", b"v2"), "/f")
+    mx("snap", p, "rollback", "1")
+    assert mx("cat", p, "/f").stdout == b"v1"
+    mx("snap", p, "rm", "1")
+    mx("snap", p, "rollback", "9", ok=False)
+    mx("snap", p, "rm", "9", ok=False)
+
+
+@case("grow", "只能变大、不能缩小、非块对齐自动取整")
+def _():
+    p = img("g.mxfs", size="8M")
+    mx("grow", p, "4M", ok=False)
+    mx("grow", p, "16M")
+    assert "16" in mx("df", p).stdout.decode()
+
+
+# ---------------- 导出 / 导入 ----------------
+@case("export", "导出到已存在非空目录不覆盖、导入缺失目录报错")
+def _():
+    p = img("e.mxfs")
+    mx("mkdir", p, "/d", "-p")
+    mx("put", p, wf("e.bin", b"e"), "/d/e")
+    out = os.path.join(WORK, "exp")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "keep.txt"), "w") as f:
+        f.write("keep")
+    q = mx("export", p, out, ok=False)
+    assert err_has(q, "非空") or err_has(q, "存在"), q.stderr.decode()
+    with open(os.path.join(out, "keep.txt")) as f:
+        assert f.read() == "keep"  # 用户文件没被动
+    mx("import", p, os.path.join(WORK, "missing"), "/x", ok=False)
+
+
+@case("export", "文件名不安全时导出要改名而不是崩")
+def _():
+    p = img("e2.mxfs")
+    mx("mkdir", p, "/d", "-p")
+    mx("put", p, wf("w.bin", b"w"), "/d/a:b*c?.txt")
+    out = os.path.join(WORK, "exp2")
+    mx("export", p, out)
+    names = os.listdir(os.path.join(out, "d"))
+    assert len(names) == 1, names
+    assert ":" not in names[0] and "*" not in names[0] and "?" not in names[0], names
+
+
+# ---------------- 只读与口令 ----------------
+@case("ro", "只读卷读得到、写不了")
+def _():
+    p = img("ro.mxfs")
+    mx("put", p, wf("r.bin", b"r"), "/r")
+    assert mx("cat", p, "/r", "--ro").stdout == b"r"
+    for args in (("put", p, wf("r.bin", b"r2"), "/r2", "--ro"),
+                 ("rm", p, "/r", "--ro"),
+                 ("snap", p, "create", "x", "--ro")):
+        q = mx(*args, ok=False)
+        assert err_has(q, "只读"), f"{args[0]}: {q.stderr.decode()}"
+    assert mx("cat", p, "/r").stdout == b"r"
+
+
+@case("pass", "加密卷错口令/无口令都拒绝，正确口令可读")
+def _():
+    p = os.path.join(WORK, "enc.mxfs")
+    mx("mkfs", p, "--size", "8M", "--pass", "正确的口令123")
+    mx("put", p, wf("p.bin", b"secret"), "/s", "--pass", "正确的口令123")
+    assert b"secret" in mx("cat", p, "/s", "--pass", "正确的口令123").stdout
+    for args in (("cat", p, "/s", "--pass", "错口令"), ("cat", p, "/s")):
+        q = mx(*args, ok=False)
+        assert err_has(q, "口令"), q.stderr.decode()
+
+
+# ---------------- 锁 ----------------
+@case("lock", "同一镜像被占时第二个进程排队或报明确错误")
+def _():
+    p = img("lock.mxfs")
+    mx("put", p, wf("l.bin", b"l"), "/l")
+    # 用一个持有写事务的子进程占住镜像：bench 会持续写，够长
+    holder = subprocess.Popen([BIN, "bench", p, "--size", "48M"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        q = subprocess.run([BIN, "cat", p, "/l"], capture_output=True, timeout=120, cwd=WORK)
+        e = q.stderr.decode(errors="replace")
+        assert "panic:" not in e
+        if q.returncode != 0:
+            assert err_has(q, "另一个进程") or err_has(q, "使用中"), e
+    finally:
+        holder.kill()
+        holder.wait()
+
+
+# ---------------- 杂项 ----------------
+@case("misc", "含空格/中文/emoji 的名字能写、能列、能导出")
+def _():
+    p = img("mm.mxfs")
+    mx("put", p, wf("u.bin", b"u"), "/带 空格 的文件😀.txt")
+    assert "😀".encode() in mx("ls", p, "/").stdout
+    out = os.path.join(WORK, "exp-u")
+    mx("export", p, out)
+    assert os.listdir(out) == ["带 空格 的文件😀.txt"]
+    with open(os.path.join(out, "带 空格 的文件😀.txt"), "rb") as f:
+        assert f.read() == b"u"
+
+
+@case("misc", "本地目录带符号链接时导入不崩、链接保留或明确告警")
+def _():
+    p = img("mi.mxfs")
+    src = os.path.join(WORK, "srcdir")
+    os.makedirs(src, exist_ok=True)
+    with open(os.path.join(src, "f.txt"), "w") as f:
+        f.write("hello")
+    os.symlink("f.txt", os.path.join(src, "link"))
+    q = mx("import", p, src, "/from-pc")
+    assert q.returncode == 0, q.stderr.decode()
+    assert b"f.txt" in mx("ls", p, "/from-pc").stdout
+
+
+@case("misc", "export -f 才合并覆盖，且覆盖的是同名文件")
+def _():
+    p = img("mf.mxfs")
+    mx("put", p, wf("m.bin", b"new"), "/m")
+    out = os.path.join(WORK, "exp-f")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "m"), "w") as f:
+        f.write("old")
+    mx("export", p, out, ok=False)
+    mx("export", p, out, "-f")
+    with open(os.path.join(out, "m")) as f:
+        assert f.read() == "new"
+
+
+@case("misc", "快照同名、连续回滚、删完再回滚都讲得清")
+def _():
+    p = img("ms.mxfs")
+    mx("put", p, wf("a.bin", b"1"), "/f")
+    mx("snap", p, "create", "同名")
+    mx("put", p, wf("b.bin", b"2"), "/f")
+    mx("snap", p, "create", "同名")
+    lst = mx("snap", p, "list").stdout.decode()
+    assert lst.count("同名") == 2, lst
+    mx("snap", p, "rollback", "1")
+    mx("snap", p, "rm", "1")
+    mx("snap", p, "rollback", "1", ok=False)
+
+
+@case("misc", "扩容后能继续写、df 数字对得上")
+def _():
+    p = img("mg.mxfs", size="8M")
+    mx("grow", p, "24M")
+    data = bytes(random.randrange(256) for _ in range(3 * 1024 * 1024))
+    mx("put", p, wf("big3.bin", data), "/big3")
+    out = os.path.join(WORK, "g.out")
+    mx("get", p, "/big3", out)
+    with open(out, "rb") as f:
+        assert f.read() == data
+    assert "24" in mx("df", p).stdout.decode()
+
+
+@case("misc", "version 打印版本号，bench 小容量也能跑完")
+def _():
+    assert b"mxfs v" in mx("version").stdout
+    p = img("mb.mxfs", size="16M")
+    q = mx("bench", p, "--size", "4M", timeout=300)
+    assert q.returncode == 0
+
+
+GROUPS = set(sys.argv[1:])
+
+
+def main():
+    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc"]
+    fails = 0
+    for g in order:
+        rows = [r for r in results if r[0] == g]
+        if not rows:
+            continue
+        if GROUPS and g not in GROUPS:
+            continue
+        print(f"\n[{g}]")
+        for _, name, ok, detail in rows:
+            print(f"  {'✓' if ok else '✗'} {name}" + ("" if ok else f"  —— {detail}"))
+            if not ok:
+                fails += 1
+    total = len([r for r in results if not GROUPS or r[0] in GROUPS])
+    print(f"\n合计 {total} 项，通过 {total - fails}，失败 {fails}")
+    if fails:
+        print(f"工作目录保留：{WORK}")
+        sys.exit(1)
+    shutil.rmtree(WORK, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

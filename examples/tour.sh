@@ -63,10 +63,10 @@ ls -1 exported/docs | head -5 | sed 's/^/   /'
 note "导出的就是普通文件，任何系统、任何工具都能读，不需要装驱动。"
 
 step "9. 加密卷：口令不对就打不开"
-M mkfs vault.mxfs --size 8M --pass 我的口令 >/dev/null
-M put vault.mxfs notes.txt /secret.txt --pass 我的口令 >/dev/null
-echo "   正确口令：$(M cat vault.mxfs /secret.txt --pass 我的口令 | head -c 24)..."
-if M cat vault.mxfs /secret.txt --pass 错误口令 >/dev/null 2>&1; then
+M mkfs vault.mxfs --size 8M --pass 这是我的口令2026 >/dev/null
+M put vault.mxfs notes.txt /secret.txt --pass 这是我的口令2026 >/dev/null
+echo "   正确口令：$(M cat vault.mxfs /secret.txt --pass 这是我的口令2026 | head -c 24)..."
+if M cat vault.mxfs /secret.txt --pass 错误的口令2026 >/dev/null 2>&1; then
   echo "   错口令竟然打开了（不应该）"
 else
   echo "   错误口令：被拒绝"
