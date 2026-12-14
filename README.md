@@ -13,7 +13,7 @@
 - 大文件不吃内存：读写在 CLI 侧是流式的，190 MiB 文件导入时峰值内存 33 MB
 - 崩溃一致性：用"按写操作前缀重放"的方式，对**每一个可能的掉电点**都验证过（详见下文）
 
-仓库：<https://github.com/Lxy-code-c/MergeXFS> · 六平台二进制见 [Release](https://github.com/Lxy-code-c/MergeXFS/releases/tag/v0.1.0)
+仓库：<https://github.com/Lxy-code-c/MergeXFS> · 六平台二进制见 [最新 Release](https://github.com/Lxy-code-c/MergeXFS/releases/latest) · 全部命令见 [docs/CLI.md](docs/CLI.md)
 
 ```
 $ mxfs mkfs disk.mxfs --size 64G --label 归档卷
@@ -84,6 +84,12 @@ go build -tags fuse -o mxfs ./cmd/mxfs
 
 # 六个平台一次编完
 ./scripts/build-all.sh
+
+# 提交前自检（gofmt + vet + 单测 + 端到端）
+make check
+
+# 五分钟体验：建卷→去重→快照→秒级回滚→体检→导出→加密
+./examples/tour.sh
 ```
 
 ### 五分钟体验（会自动建卷、写数据、做快照、回滚、加密，全程打印真实结果）
@@ -247,6 +253,7 @@ MergeXFS/
 ├── internal/disk/      块设备层：密封、CRC32C、AES-GCM、PBKDF2、内存设备
 ├── internal/btree/     CoW B+ 树：定长键、虚拟块号、提交与合并
 ├── internal/fs/        文件系统：超级块、inode、目录、extent、压缩、去重、快照、GC、fsck
+├── docs/CLI.md         命令行参考（含每种子命令与常见错误）
 ├── docs/DESIGN.md      设计推演与取舍
 ├── docs/FORMAT.md      磁盘格式规范 v1
 ├── tests/e2e.sh        命令行端到端演练
@@ -272,3 +279,17 @@ MergeXFS/
 ## 10. 许可
 
 MIT。
+
+---
+
+## English
+
+**MergeXFS** is a user-space filesystem with **one on-disk format readable on Linux, macOS and Windows** through the same single-binary CLI (no kernel module, no driver, no root).
+
+What it gives you: copy-on-write B+ tree (single root pointer, atomic commit, no journal replay), O(1) snapshots and instant rollback, block-level deduplication (content-verified before reuse), transparent deflate compression, per-block CRC32C, optional 2-way replication with read-side self-healing, AES-256-GCM full-disk encryption, online grow, sparse files, hard/symbolic links, xattrs, `fsck` that can pinpoint `ino/chunk/replica`, and reachability-based GC instead of reference counting.
+
+Cross-system access has three paths: the CLI itself, `mxfs export` (projects the volume into a plain directory tree, works on Windows without WinFsp), and an optional FUSE mount on Linux/macOS.
+
+Build: `make build` (Go 1.23, no third-party deps except the optional FUSE adapter). Test: `make test`, `make e2e`. Format spec: `docs/FORMAT.md`. Design rationale: `docs/DESIGN.md`. CLI reference: `docs/CLI.md`.
+
+Known limits, stated plainly: the FUSE layer is compile-verified only on the build machine (no `/dev/fuse` there), record size is fixed at 4048 B, and there is a single writer per volume (concurrent processes queue on a file lock rather than writing in parallel).
