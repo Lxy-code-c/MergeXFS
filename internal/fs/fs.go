@@ -160,6 +160,10 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 	fs.tree = newTreeOn(fs)
 	tr, err := btree.Open(fs, sup.RootPtr)
 	if err != nil {
+		// 加密卷解不开根节点，绝大多数情况是口令错，而不是数据坏。
+		if sup.Encrypted() {
+			return nil, fmt.Errorf("%w（也可能是镜像损坏）: 根节点无法解密", ErrBadPass)
+		}
 		return nil, fmt.Errorf("%w: 根节点不可读: %v", ErrCorrupt, err)
 	}
 	fs.tree = tr

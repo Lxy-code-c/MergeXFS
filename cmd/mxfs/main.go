@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -228,30 +227,45 @@ func cmdMkfs(args []string) error {
 }
 
 // withFS 打开镜像、执行子命令、关闭。
+// 全局参数（--pass / --ro）允许出现在任意位置，剩下原样交给子命令，
+// 免得 "--pass" 写在文件路径之后却被 flag 包当成位置参数忽略掉。
 func withFS(args []string, fn func(f *fs.FS, rest []string) error) error {
-	fl := flag.NewFlagSet("mxfs", flag.ContinueOnError)
-	fl.SetOutput(io.Discard)
-	pass := fl.String("pass", os.Getenv("MXFS_PASS"), "")
-	ro := fl.Bool("ro", false, "")
 	if len(args) == 0 {
 		return fmt.Errorf("缺少镜像路径")
 	}
-	// 只解析镜像路径之前的全局参数
 	path := args[0]
-	if err := fl.Parse(args[1:]); err != nil {
-		// 子命令参数里有非法 flag 时，退回原样传递
-		_ = pass
+	pass := os.Getenv("MXFS_PASS")
+	ro := false
+	var rest []string
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--pass" || a == "-pass":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--pass 缺少口令")
+			}
+			pass = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--pass="):
+			pass = strings.TrimPrefix(a, "--pass=")
+		case strings.HasPrefix(a, "-pass="):
+			pass = strings.TrimPrefix(a, "-pass=")
+		case a == "--ro" || a == "-ro":
+			ro = true
+		default:
+			rest = append(rest, a)
+		}
 	}
 	dev, err := disk.OpenFile(path, nil, 0)
 	if err != nil {
 		return fmt.Errorf("打开镜像 %s: %w", path, err)
 	}
-	f, err := fs.Open(dev, fs.OpenOptions{Passphrase: *pass, ReadOnly: *ro})
+	f, err := fs.Open(dev, fs.OpenOptions{Passphrase: pass, ReadOnly: ro})
 	if err != nil {
 		dev.Close()
 		return err
 	}
-	err = fn(f, fl.Args())
+	err = fn(f, rest)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -647,10 +661,18 @@ func cmdGc(f *fs.FS, args []string) error {
 	if err != nil {
 		return err
 	}
-	_, usedAfter, _ := f.Statfs()
-	fmt.Printf("GC 完成：回收 %d 块 (%s)，已用 %s -> %s\n", freed,
-		humanBytes(int64(freed)*disk.BlockSize), humanBytes(int64(usedBefore)*disk.BlockSize),
-		humanBytes(int64(usedAfter)*disk.BlockSize))
+	total, usedAfter, freeAfter := f.Statfs()
+	if freed > 0 {
+		fmt.Printf("GC 完成：本次回收 %d 块 (%s)，已用 %s -> %s，空闲 %s\n", freed,
+			humanBytes(int64(freed)*disk.BlockSize), humanBytes(int64(usedBefore)*disk.BlockSize),
+			humanBytes(int64(usedAfter)*disk.BlockSize), humanBytes(int64(freeAfter)*disk.BlockSize))
+		return nil
+	}
+	// 每次打开卷都会做一次可达性遍历，删除的空间通常已在打开时回收；
+	// 如实说明，而不是打一句"回收 0 块"让人以为没生效。
+	fmt.Printf("GC 完成：已用 %s / %s，空闲 %s（删除的数据在打开卷时已自动回收）\n",
+		humanBytes(int64(usedAfter)*disk.BlockSize), humanBytes(int64(total)*disk.BlockSize),
+		humanBytes(int64(freeAfter)*disk.BlockSize))
 	return nil
 }
 

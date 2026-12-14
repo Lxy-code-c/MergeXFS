@@ -1,5 +1,10 @@
 # MergeXFS
 
+[![release](https://img.shields.io/github/v/release/Lxy-code-c/MergeXFS?label=release)](https://github.com/Lxy-code-c/MergeXFS/releases)
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![go](https://img.shields.io/badge/go-1.23-00ADD8)](go.mod)
+[![platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey)](#2-能力矩阵)
+
 **一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容，Linux / macOS / Windows 同一套格式、同一套实现。**
 
 - 代码量：6223 行 Go（核心 3 个包），19 个测试用例 + 10 步端到端演练，零第三方依赖（FUSE 适配层除外）
@@ -67,7 +72,7 @@ $ mxfs put disk.mxfs 备份.tar /backup/2026.tar
 ### 构建
 
 ```bash
-git clone <repo> && cd MergeXFS
+git clone https://github.com/Lxy-code-c/MergeXFS && cd MergeXFS
 
 # 无 FUSE（任何平台都能编）
 go build -o mxfs ./cmd/mxfs
@@ -77,6 +82,12 @@ go build -tags fuse -o mxfs ./cmd/mxfs
 
 # 六个平台一次编完
 ./scripts/build-all.sh
+```
+
+### 五分钟体验（会自动建卷、写数据、做快照、回滚、加密，全程打印真实结果）
+
+```bash
+make build && ./examples/tour.sh
 ```
 
 ### 基本操作
@@ -185,6 +196,7 @@ go test ./internal/btree -v   # B+ 树：随机操作对拍 + 提交重开 + 范
 go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密 / 自愈 / 掉电重放 / GC / 扩容
 ./tests/e2e.sh                # 命令行端到端演练（10 步，会打印真实数据）
 ./tests/bench.sh              # 只跑性能基准
+./examples/tour.sh            # 五分钟体验脚本（演示 + 讲解）
 ```
 
 已覆盖的关键场景：
@@ -228,6 +240,9 @@ MergeXFS/
 ├── docs/DESIGN.md      设计推演与取舍
 ├── docs/FORMAT.md      磁盘格式规范 v1
 ├── tests/e2e.sh        命令行端到端演练
+├── examples/tour.sh    五分钟体验脚本
+├── CHANGELOG.md        版本记录
+├── SECURITY.md         安全模型与漏洞报告
 └── scripts/build-all.sh 六平台交叉编译
 ```
 
