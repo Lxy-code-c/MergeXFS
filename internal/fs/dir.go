@@ -2,6 +2,7 @@ package fs
 
 import (
 	"fmt"
+	"path"
 	"strings"
 
 	"mergexfs/internal/btree"
@@ -156,12 +157,21 @@ func (fs *FS) Remove(path string) error {
 
 // deleteInode 删除 inode 及其数据/链接内容。
 func (tx *Txn) deleteInode(in *Inode) error {
-	fs := tx.fs
-	if in.Nlink > 1 {
+	// 目录的 nlink 天生是 2（"." 和父目录里的那一项），且不允许硬链接，
+	// 所以目录被摘除目录项后必须直接删除 inode，不能按 nlink 判断——
+	// 否则每 rm -r 掉一个带子目录的目录就会留下一个孤儿 inode。
+	if in.Nlink > 1 && !in.IsDir() {
 		in.Nlink--
 		in.Ctime = now()
 		return tx.putInode(in)
 	}
+	return tx.deleteInodeForce(in)
+}
+
+// deleteInodeForce 无条件删除 inode（含 extent 键、符号链接目标）。
+// 供 fsck 清理孤儿 inode 使用：孤儿没有目录项，nlink 已经不可信。
+func (tx *Txn) deleteInodeForce(in *Inode) error {
+	fs := tx.fs
 	lo := btree.MakeKey(btree.TExtent, in.Ino, 0)
 	hi := prefixEnd(btree.TExtent, in.Ino)
 	var keys []btree.Key
@@ -181,6 +191,13 @@ func (tx *Txn) deleteInode(in *Inode) error {
 	}
 	_, err := fs.tree.Delete(btreeInodeKey(in.Ino))
 	return err
+}
+
+// cleanSlashPath 规范化卷内路径，供"是否移动进自己的子树"判断使用。
+// resolve() 本身也是纯词法解析（".." 直接弹栈），所以两者语义一致。
+func cleanSlashPath(p string) string {
+	c := path.Clean("/" + strings.TrimPrefix(p, "/"))
+	return c
 }
 
 // Rename 重命名/移动。
@@ -205,6 +222,13 @@ func (fs *FS) Rename(oldPath, newPath string) error {
 	}
 	if opin.Ino == npin.Ino && oname == nname {
 		return tx.Commit()
+	}
+	// 目录不能移动到自己（或自己的后代）里面：否则整棵子树会从树上掉下来。
+	if in.IsDir() {
+		op, np := cleanSlashPath(oldPath), cleanSlashPath(newPath)
+		if np == op || strings.HasPrefix(np, op+"/") {
+			return fmt.Errorf("%w: 不能把目录移动到它自己的子目录里", ErrInvalid)
+		}
 	}
 	// 目标已存在则覆盖（目录必须为空）
 	if old, err := tx.lookup(npin.Ino, nname); err == nil {

@@ -48,7 +48,8 @@ func (i *Inode) Type() uint8 {
 	}
 }
 
-func (i *Inode) IsDir() bool { return i.Type() == TypeDir }
+func (i *Inode) IsDir() bool     { return i.Type() == TypeDir }
+func (i *Inode) IsSymlink() bool { return i.Type() == TypeSymlink }
 
 func (i *Inode) encode() []byte {
 	xn := 0

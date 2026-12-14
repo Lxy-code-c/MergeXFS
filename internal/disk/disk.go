@@ -151,6 +151,10 @@ func OpenFile(path string, sealer *Sealer, nblk uint64) (*Device, error) {
 	if nblk == 0 {
 		nblk = uint64(st.Size()) / BlockSize
 	}
+	if err := lockFile(f); err != nil {
+		f.Close()
+		return nil, err
+	}
 	return &Device{f: f, nblk: nblk, sealer: sealer}, nil
 }
 
@@ -164,11 +168,14 @@ func CreateFile(path string, nblk uint64) error {
 	return f.Truncate(int64(nblk) * BlockSize)
 }
 
-func (d *Device) NumBlocks() uint64     { return d.nblk }
-func (d *Device) CapBytes() uint64      { return d.nblk * BlockSize }
-func (d *Device) File() *os.File        { return d.f }
-func (d *Device) Sealer() *Sealer       { return d.sealer }
-func (d *Device) Close() error          { return d.f.Close() }
+func (d *Device) NumBlocks() uint64 { return d.nblk }
+func (d *Device) CapBytes() uint64  { return d.nblk * BlockSize }
+func (d *Device) File() *os.File    { return d.f }
+func (d *Device) Sealer() *Sealer   { return d.sealer }
+func (d *Device) Close() error {
+	unlockFile(d.f)
+	return d.f.Close()
+}
 func (d *Device) offset(b uint64) int64 { return int64(b) * BlockSize }
 
 // SetSealer 替换密封器（打开加密卷时使用）。

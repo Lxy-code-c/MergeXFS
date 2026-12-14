@@ -2,10 +2,12 @@
 package main
 
 import (
+	"bufio"
 	"crypto/rand"
 	"flag"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"sort"
@@ -307,6 +309,27 @@ func maxu(a, b uint64) uint64 {
 	return b
 }
 
+// cleanRoot 判断路径是否指向根（"/"、""、"//"、"/./" 等）。
+func cleanRoot(p string) string {
+	var st []string
+	for _, s := range strings.Split(p, "/") {
+		switch s {
+		case "", ".":
+			continue
+		case "..":
+			if len(st) > 0 {
+				st = st[:len(st)-1]
+			}
+			continue
+		}
+		st = append(st, s)
+	}
+	if len(st) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(st, "/")
+}
+
 // safeName 判断镜像中的目录项名能否安全落成本地文件名。
 func safeName(name string) bool {
 	if name == "" || name == "." || name == ".." || len(name) > 255 {
@@ -362,8 +385,8 @@ func cmdLs(f *fs.FS, args []string) error {
 			if err != nil {
 				continue
 			}
-			fmt.Printf("%s %2d %-10d %-12s %s\n", modeString(in.Mode), in.Nlink, in.Size,
-				time.Unix(0, in.Mtime).Format("01-02 15:04"), e.Name)
+			fmt.Printf("%s %2d %9s  %s  %s\n", modeString(in.Mode), in.Nlink,
+				humanBytes(int64(in.Size)), time.Unix(0, in.Mtime).Format("01-02 15:04"), e.Name)
 		} else {
 			fmt.Println(e.Name)
 		}
@@ -440,12 +463,30 @@ func cmdCat(f *fs.FS, args []string) error {
 	if len(args) < 1 {
 		return fmt.Errorf("用法: mxfs cat <镜像> <路径>")
 	}
-	data, err := f.ReadAll(args[0])
-	if err != nil {
+	p := args[0]
+	// 像 cat 一样跟随符号链接（最多 8 跳，防止环）
+	for i := 0; i < 8; i++ {
+		in, err := f.Stat(p)
+		if err != nil {
+			return err
+		}
+		if !in.IsSymlink() {
+			break
+		}
+		t, err := f.Readlink(p)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(t, "/") {
+			t = path.Join(path.Dir(p), t)
+		}
+		p = t
+	}
+	out := bufio.NewWriterSize(os.Stdout, 1<<20)
+	if _, err := f.ReadTo(p, out); err != nil {
 		return err
 	}
-	_, err = os.Stdout.Write(data)
-	return err
+	return out.Flush()
 }
 
 func cmdPut(f *fs.FS, args []string) error {
@@ -453,17 +494,25 @@ func cmdPut(f *fs.FS, args []string) error {
 		return fmt.Errorf("用法: mxfs put <镜像> <本地文件> <目标路径>")
 	}
 	local, target := args[0], args[1]
-	data, err := os.ReadFile(local)
+	fh, err := os.Open(local)
 	if err != nil {
 		return err
 	}
+	defer fh.Close()
+	if st, err := fh.Stat(); err == nil && st.IsDir() {
+		return fmt.Errorf("%s 是目录", local)
+	}
 	start := time.Now()
-	if err := f.WriteFile(target, data); err != nil {
+	n, err := f.WriteFrom(target, fh)
+	if err != nil {
 		return err
 	}
 	d := time.Since(start)
-	fmt.Printf("已写入 %s (%s)，耗时 %s，%.2f MiB/s\n", target, humanBytes(int64(len(data))), d.Round(time.Millisecond),
-		float64(len(data))/(1<<20)/d.Seconds())
+	rate := 0.0
+	if secs := d.Seconds(); secs > 0 {
+		rate = float64(n) / (1 << 20) / secs
+	}
+	fmt.Printf("已写入 %s (%s)，耗时 %s，%.2f MiB/s\n", target, humanBytes(n), d.Round(time.Millisecond), rate)
 	return nil
 }
 
@@ -471,14 +520,19 @@ func cmdGet(f *fs.FS, args []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("用法: mxfs get <镜像> <路径> <本地文件>")
 	}
-	data, err := f.ReadAll(args[0])
+	out, err := os.OpenFile(args[1], os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(args[1], data, 0o644); err != nil {
+	defer out.Close()
+	n, err := f.ReadTo(args[0], out)
+	if err != nil {
 		return err
 	}
-	fmt.Printf("已导出 %s -> %s (%s)\n", args[0], args[1], humanBytes(int64(len(data))))
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	fmt.Printf("已导出 %s -> %s (%s)\n", args[0], args[1], humanBytes(n))
 	return nil
 }
 
@@ -514,20 +568,24 @@ func cmdRm(f *fs.FS, args []string) error {
 	if len(rest) < 1 {
 		return fmt.Errorf("用法: mxfs rm <镜像> <路径> [-r]")
 	}
+	if p := cleanRoot(rest[0]); p == "/" {
+		return fmt.Errorf("拒绝删除根目录")
+	}
 	if !recursive {
 		return f.Remove(rest[0])
 	}
-	// 递归删除：先深后浅
-	paths, err := f.ListTree(rest[0])
-	if err != nil {
-		return err
-	}
+	// 带 -r 时先判断类型：文件直接删，目录才需要先深后浅地遍历，
+	// 否则"rm -r 一个文件"会因为 ListTree 报"不是目录"而失败。
 	in, err := f.Stat(rest[0])
 	if err != nil {
 		return err
 	}
 	if !in.IsDir() {
 		return f.Remove(rest[0])
+	}
+	paths, err := f.ListTree(rest[0])
+	if err != nil {
+		return err
 	}
 	sort.Slice(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
 	for _, p := range paths {
@@ -800,11 +858,15 @@ func cmdExport(f *fs.FS, args []string) error {
 					fmt.Fprintf(os.Stderr, "警告: 创建符号链接失败 %s: %v\n", lp, err)
 				}
 			default:
-				data, err := f.ReadAll(fp)
+				out, err := os.OpenFile(lp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(in.Mode&0o777))
 				if err != nil {
 					return err
 				}
-				if err := os.WriteFile(lp, data, os.FileMode(in.Mode&0o777)); err != nil {
+				if _, err := f.ReadTo(fp, out); err != nil {
+					out.Close()
+					return err
+				}
+				if err := out.Close(); err != nil {
 					return err
 				}
 			}
@@ -844,15 +906,17 @@ func cmdImport(f *fs.FS, args []string) error {
 			}
 			return f.Symlink(link, target)
 		}
-		data, err := os.ReadFile(p)
+		fh, err := os.Open(p)
 		if err != nil {
 			return err
 		}
-		if err := f.WriteFile(target, data); err != nil {
+		n, err := f.WriteFrom(target, fh)
+		fh.Close()
+		if err != nil {
 			return err
 		}
 		count++
-		bytesTotal += int64(len(data))
+		bytesTotal += n
 		return nil
 	})
 	if err != nil {

@@ -39,6 +39,16 @@ OUT=$("$MXFS" stat disk.mxfs /docs/soft.txt); [[ $OUT == *符号链接* ]] || fa
 OUT=$("$MXFS" xattr-get disk.mxfs /docs/text.txt user.note); [[ $OUT == *备注* ]] || fail "xattr 失败"
 pass "目录 / 硬链接 / 符号链接 / xattr"
 
+echo "[3.5] 删除语义"
+printf 'tmp\n' > t.txt
+"$MXFS" put disk.mxfs t.txt /docs/t.txt >/dev/null
+"$MXFS" rm disk.mxfs /docs/t.txt -r >/dev/null   # -r 删文件不应报"不是目录"
+OUT=$("$MXFS" ls disk.mxfs /docs); [[ $OUT == *"t.txt"* && $OUT != *"text.txt"* ]] && fail "rm -r 未删掉文件"
+"$MXFS" mkdir disk.mxfs /deep/a/b -p >/dev/null
+"$MXFS" rm disk.mxfs /deep -r >/dev/null
+OUT=$("$MXFS" ls disk.mxfs /); [[ $OUT == *deep* ]] && fail "rm -r 未删掉目录"
+pass "rm -r 对文件与目录均正确"
+
 echo "[4] 体检"
 OUT=$("$MXFS" fsck disk.mxfs); [[ $OUT == *健康* ]] || fail "fsck 报错"
 pass "fsck 健康"

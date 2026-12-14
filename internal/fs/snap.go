@@ -106,6 +106,11 @@ func (fs *FS) DeleteSnapshot(id uint64) error {
 			tx.Abort()
 		}
 	}()
+	if _, ok, err := fs.tree.Get(btreeSnapKey(id)); err != nil {
+		return err
+	} else if !ok {
+		return fmt.Errorf("%w: 快照 %d", ErrNotFound, id)
+	}
 	if _, err := fs.tree.Delete(btreeSnapKey(id)); err != nil {
 		return err
 	}

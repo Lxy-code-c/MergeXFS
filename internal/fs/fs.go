@@ -22,6 +22,9 @@ type FS struct {
 	allocMu sync.Mutex
 	used    *bitset
 	free    []uint64
+	// 当前写事务分配出去的块。事务失败/放弃时统一退回空闲表，
+	// 否则一次写爆盘的失败操作会永久占住这些块（直到下次 GC）。
+	curAlloc []uint64
 
 	// 统计
 	Reads, Writes, DedupHits, CompressedBytes, RawBytes uint64
@@ -81,16 +84,29 @@ func (fs *FS) AllocWrite(payload []byte) (uint64, error) {
 func (fs *FS) allocBlock() (uint64, error) {
 	fs.allocMu.Lock()
 	defer fs.allocMu.Unlock()
-	if len(fs.free) == 0 {
-		return 0, ErrNoSpace
+	// 用循环而不是递归：allocMu 不可重入，递归会在命中陈旧空闲项时直接死锁。
+	for len(fs.free) > 0 {
+		b := fs.free[len(fs.free)-1]
+		fs.free = fs.free[:len(fs.free)-1]
+		if fs.used.test(b) {
+			continue // 陈旧项，跳过
+		}
+		fs.used.set(b)
+		fs.curAlloc = append(fs.curAlloc, b)
+		return b, nil
 	}
-	b := fs.free[len(fs.free)-1]
-	fs.free = fs.free[:len(fs.free)-1]
-	if fs.used.test(b) {
-		return fs.allocBlock()
+	return 0, ErrNoSpace
+}
+
+// releaseAllocated 把当前事务分配过的块全部退回空闲表。
+func (fs *FS) releaseAllocated() {
+	fs.allocMu.Lock()
+	defer fs.allocMu.Unlock()
+	for _, b := range fs.curAlloc {
+		fs.used.clear(b)
+		fs.free = append(fs.free, b)
 	}
-	fs.used.set(b)
-	return b, nil
+	fs.curAlloc = fs.curAlloc[:0]
 }
 
 func (fs *FS) markUsed(b uint64) {
@@ -203,6 +219,7 @@ type Txn struct {
 // Begin 开始写事务。
 func (fs *FS) Begin() *Txn {
 	fs.mu.Lock()
+	fs.curAlloc = fs.curAlloc[:0]
 	return &Txn{fs: fs}
 }
 
@@ -227,11 +244,18 @@ func (tx *Txn) Commit() error {
 
 	root, err := fs.tree.Commit(fs)
 	if err != nil {
+		// 提交失败（多半是空间不足）：把内存树退回已提交根，
+		// 否则半截修改会留在内存里，下一次提交会把它们一起写下去。
+		_ = fs.tree.SetRoot(fs.sup.RootPtr)
+		fs.releaseAllocated()
 		return err
 	}
 	if err := fs.dev.Sync(); err != nil { // 数据先落盘
+		_ = fs.tree.SetRoot(fs.sup.RootPtr)
+		fs.releaseAllocated()
 		return err
 	}
+	fs.curAlloc = fs.curAlloc[:0]
 	fs.sup.Gen++
 	fs.sup.RootPtr = root
 	fs.sup.TotalBlocks = fs.dev.NumBlocks()
@@ -254,8 +278,9 @@ func (tx *Txn) Abort() {
 		fs.mu.RUnlock()
 		return
 	}
-	// 丢弃未提交的内存修改，回到盘上的已提交根
+	// 丢弃未提交的内存修改，回到盘上的已提交根，并退回本事务分配的块
 	_ = fs.tree.SetRoot(fs.sup.RootPtr)
+	fs.releaseAllocated()
 	fs.mu.Unlock()
 }
 

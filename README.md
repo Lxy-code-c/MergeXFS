@@ -1,5 +1,6 @@
 # MergeXFS
 
+[![ci](https://github.com/Lxy-code-c/MergeXFS/actions/workflows/ci.yml/badge.svg)](https://github.com/Lxy-code-c/MergeXFS/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/Lxy-code-c/MergeXFS?label=release)](https://github.com/Lxy-code-c/MergeXFS/releases)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![go](https://img.shields.io/badge/go-1.23-00ADD8)](go.mod)
@@ -7,8 +8,9 @@
 
 **一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容，Linux / macOS / Windows 同一套格式、同一套实现。**
 
-- 代码量：6223 行 Go（核心 3 个包），19 个测试用例 + 10 步端到端演练，零第三方依赖（FUSE 适配层除外）
-- 实测：顺序写 21–43 MiB/s、顺序读 285–579 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
+- 代码量：6783 行 Go（核心 3 个包），24 个测试用例 + 10 步端到端演练，零第三方依赖（FUSE 适配层除外）
+- 实测：顺序写 21–45 MiB/s、顺序读 285–580 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
+- 大文件不吃内存：读写在 CLI 侧是流式的，190 MiB 文件导入时峰值内存 33 MB
 - 崩溃一致性：用"按写操作前缀重放"的方式，对**每一个可能的掉电点**都验证过（详见下文）
 
 仓库：<https://github.com/Lxy-code-c/MergeXFS> · 六平台二进制见 [Release](https://github.com/Lxy-code-c/MergeXFS/releases/tag/v0.1.0)
@@ -151,6 +153,9 @@ mxfs mount disk.mxfs /mnt/mergexfs
 | 4 KiB | 21.0 MiB/s | 284.8 MiB/s |
 | 64 KiB | 43.1 MiB/s | 463.7 MiB/s |
 | 1 MiB | 41.9 MiB/s | 578.6 MiB/s |
+| 整文件（190 MiB，CLI 流式） | 44.7 MiB/s | 约 240 MiB/s |
+
+最后一行是 `mxfs put` / `mxfs cat` 的真实口径：读写都按 4048 字节记录流式处理，进程峰值内存 33 MB，与文件大小无关。
 
 **功能实测**
 
@@ -211,6 +216,10 @@ go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密
 - 脏去重索引：索引指向已被重分配成树节点的块时，写入靠**内容校验**判定未命中，不会把节点数据写进文件
 - 覆盖式重命名：目标文件被替换、旧目录项不残留；非空目录拒绝被覆盖
 - 非法文件名：超长、含 `/`、`NUL`、`.`、`..` 一律拒绝，导出时对外来镜像再做一次白名单检查
+- 目录删除不留残渣：`rm -r` 后只剩根 inode；`fsck` 会报出孤儿 inode 与链接数不符，`--repair` 能清掉
+- 移动环路：目录不能移进自己的子树（含 `..` 绕法），拒绝而不是造出不可达的环
+- 事务失败可续用：写爆盘导致提交失败后，内存树退回已提交状态、本次分配的块全部退回，后续写入照常
+- 流式读写：`WriteFrom` / `ReadTo` 逐记录处理，配合 CLI 实测 190 MiB 文件峰值 33 MB 内存
 
 ---
 
@@ -221,7 +230,8 @@ go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密
 | FUSE 层只做了编译验证 | 本机无 `/dev/fuse`，未做真实挂载测试 | 在装了 fuse3/macFUSE 的机器上验证后标记稳定 |
 | 记录大小固定 4048 B | 大文件元数据条目多，4 KiB 小块写只有 ~21 MiB/s | v0.2 支持 4 KiB–1 MiB 可调记录（需改 extent 描述符） |
 | 无内核模块 | 拿不到页缓存直通等收益 | 可选：Linux 只读内核驱动（格式已是公开规范） |
-| 一次只有单写者 | 并发写串行化（读并发安全） | v0.2 引入按 inode 的细粒度锁 |
+| 一次只有单写者 | 同一进程内写事务串行；跨进程用镜像文件锁排队（5 秒超时） | v0.2 引入按 inode 的细粒度锁 |
+| Windows 的锁是锁文件 | 进程被强杀会残留 `.lock`，错误信息里给出删除提示 | 换用 LockFileEx |
 | 无 RAID-Z / 校验盘 | 只能双副本，不能 N+1 | 磁盘组 + 校验块 |
 | 无配额、reflink、在线 fsck | — | 路线图 |
 | POSIX 语义不完整 | 无 `O_APPEND` 原子性、无文件锁、无 `renameat2` 全部标志 | FUSE 层按需补齐 |

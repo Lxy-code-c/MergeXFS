@@ -28,6 +28,7 @@ var (
 	ErrExists    = errors.New("已存在")
 	ErrNotDir    = errors.New("不是目录")
 	ErrIsDir     = errors.New("是目录")
+	ErrIsSymlink = errors.New("是符号链接")
 	ErrNotEmpty  = errors.New("目录非空")
 	ErrNoSpace   = errors.New("空间不足")
 	ErrInvalid   = errors.New("参数无效")

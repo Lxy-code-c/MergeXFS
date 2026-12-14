@@ -372,6 +372,9 @@ func (fs *FS) ReadAll(path string) ([]byte, error) {
 	if in.IsDir() {
 		return nil, ErrIsDir
 	}
+	if in.IsSymlink() {
+		return nil, ErrIsSymlink
+	}
 	out := make([]byte, in.Size)
 	if in.Size == 0 {
 		return out, nil

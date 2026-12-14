@@ -36,6 +36,8 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 
 	rep := &FsckReport{Gen: fs.sup.Gen, Depth: fs.tree.Depth()}
 	inodes := map[uint64]bool{}
+	inodeObjs := map[uint64]*Inode{}
+	refs := map[uint64]int{}
 	extentIno := map[uint64]int{}
 	type direntRec struct {
 		dir string
@@ -54,6 +56,7 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 				return true
 			}
 			inodes[in.Ino] = true
+			inodeObjs[in.Ino] = in
 			rep.Inodes++
 			if in.IsDir() {
 				rep.Dirs++
@@ -73,7 +76,7 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 				payload := make([]byte, 4048)
 				if err := fs.dev.ReadBlock(e.Phys[i], payload); err != nil {
 					if repair && e.Nrep == 2 && i == 0 {
-						if _, herr := (&Txn{fs: fs}).readBlockWithHeal(e, 0); herr == nil {
+						if _, herr := tx.readBlockWithHeal(e, 0); herr == nil {
 							rep.Repaired++
 							rep.Errors = append(rep.Errors, fmt.Sprintf("extent ino=%d chunk=%d 主副本损坏，已用副本修复", k.Ino(), k.Arg()))
 							continue
@@ -90,6 +93,7 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 			}
 			for _, e := range es {
 				dirents = append(dirents, direntRec{dir: fmt.Sprint(k.Ino()), e: e})
+				refs[e.Ino]++
 			}
 		case 0x06:
 			rep.Snapshots++
@@ -114,6 +118,48 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 			}
 		}
 	}
+
+	// 反向检查：除根之外，没有被任何目录项引用的 inode 就是孤儿（占着 inode 号和数据块）
+	orphans := make([]uint64, 0)
+	for ino := range inodes {
+		if ino == 1 || refs[ino] > 0 {
+			continue
+		}
+		orphans = append(orphans, ino)
+	}
+	sort.Slice(orphans, func(i, j int) bool { return orphans[i] < orphans[j] })
+	removed := map[uint64]bool{}
+	for _, ino := range orphans {
+		in := inodeObjs[ino]
+		kind := "文件"
+		if in != nil && in.IsDir() {
+			kind = "目录"
+		}
+		rep.Errors = append(rep.Errors, fmt.Sprintf("孤儿%s inode %d（无目录项引用）", kind, ino))
+		if repair && in != nil {
+			if err := tx.deleteInodeForce(in); err == nil {
+				rep.Repaired++
+				removed[ino] = true
+			}
+		}
+	}
+
+	// 链接数对不上：普通文件的 nlink 必须等于目录项引用次数
+	for ino, in := range inodeObjs {
+		if ino == 1 || in.IsDir() || removed[ino] || refs[ino] == 0 {
+			continue
+		}
+		if want := uint32(refs[ino]); want != in.Nlink {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("inode %d 链接数 %d，实际被引用 %d 次", ino, in.Nlink, want))
+			if repair {
+				in.Nlink = want
+				if err := tx.putInode(in); err == nil {
+					rep.Repaired++
+				}
+			}
+		}
+	}
+
 	if repair && rep.Repaired > 0 {
 		if err := tx.Commit(); err != nil {
 			return nil, err

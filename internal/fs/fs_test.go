@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/rand"
 	"fmt"
+	"io"
 	mrand "math/rand"
+	"strings"
 	"testing"
 
 	"mergexfs/internal/btree"
@@ -737,4 +739,191 @@ func TestRandomOpsNeverCorrupt(t *testing.T) {
 		f.Close()
 	}
 	fmt.Println("随机操作校验完成")
+}
+
+// TestStreamRoundTrip 流式读写：内容、长度、空洞都对得上。
+func TestStreamRoundTrip(t *testing.T) {
+	f, _ := mkfsMem(t, 4096, FormatOptions{Compress: true, Dedup: true})
+	defer f.Close()
+
+	raw := make([]byte, 5*ChunkSize+123)
+	for i := range raw {
+		raw[i] = byte(i*7 + i/13)
+	}
+	n, err := f.WriteFrom("/big.bin", bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != int64(len(raw)) {
+		t.Fatalf("写入字节数 %d，期望 %d", n, len(raw))
+	}
+	var out bytes.Buffer
+	m, err := f.ReadTo("/big.bin", &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m != int64(len(raw)) || !bytes.Equal(out.Bytes(), raw) {
+		t.Fatalf("流式回读不一致: %d vs %d", m, len(raw))
+	}
+
+	// 空文件
+	if n, err := f.WriteFrom("/empty.bin", bytes.NewReader(nil)); err != nil || n != 0 {
+		t.Fatalf("空文件写入: %d %v", n, err)
+	}
+	if m, err := f.ReadTo("/empty.bin", io.Discard); err != nil || m != 0 {
+		t.Fatalf("空文件读取: %d %v", m, err)
+	}
+
+	// 稀疏文件的流式读取要补零
+	if err := f.Create("/sparse.bin", 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.TruncatePath("/sparse.bin", 3*ChunkSize+7); err != nil {
+		t.Fatal(err)
+	}
+	var sp bytes.Buffer
+	if _, err := f.ReadTo("/sparse.bin", &sp); err != nil {
+		t.Fatal(err)
+	}
+	if sp.Len() != 3*int(ChunkSize)+7 {
+		t.Fatalf("稀疏文件长度 %d", sp.Len())
+	}
+	for _, b := range sp.Bytes() {
+		if b != 0 {
+			t.Fatal("稀疏区被写脏")
+		}
+	}
+}
+
+// TestRenameIntoItself 目录不能移进自己的子树（否则成环，整棵子目录失联）。
+func TestRenameIntoItself(t *testing.T) {
+	f, _ := mkfsMem(t, 256, FormatOptions{})
+	defer f.Close()
+	if err := f.MkdirAll("/a/b", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cases := [][2]string{
+		{"/a", "/a/b"},
+		{"/a", "/a/b/c"},
+		{"/a", "/a/./b/../b/x"},
+	}
+	for _, c := range cases {
+		if err := f.Rename(c[0], c[1]); err == nil {
+			t.Errorf("%s -> %s 竟然被允许", c[0], c[1])
+		}
+	}
+	// 正常改名仍然可以
+	if err := f.MkdirAll("/z", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Rename("/a", "/c"); err != nil {
+		t.Fatalf("正常改名失败: %v", err)
+	}
+	rep, err := f.Fsck(false)
+	if err != nil || !rep.OK() {
+		t.Fatalf("改名后体检异常: %v %+v", err, rep)
+	}
+}
+
+// TestCommitFailureLeavesStateClean 空间不足导致提交失败后，内存树必须退回已提交状态。
+func TestCommitFailureLeavesStateClean(t *testing.T) {
+	f, _ := mkfsMem(t, 256, FormatOptions{})
+	defer f.Close()
+	if err := f.WriteFile("/keep.txt", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	big := make([]byte, int(ChunkSize)*600) // 随机数据不可压缩，必然写爆
+	rand.Read(big)
+	if err := f.WriteFile("/huge.bin", big); err == nil {
+		t.Fatal("期望空间不足")
+	}
+	got, err := f.ReadAll("/keep.txt")
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("失败事务污染了已有文件: %q %v", got, err)
+	}
+	if _, err := f.Stat("/huge.bin"); err == nil {
+		t.Fatal("失败事务留下了半截文件")
+	}
+	if err := f.WriteFile("/after.txt", []byte("still works")); err != nil {
+		t.Fatalf("失败后无法继续写入: %v", err)
+	}
+	rep, err := f.Fsck(false)
+	if err != nil || !rep.OK() {
+		t.Fatalf("体检异常: %v %+v", err, rep)
+	}
+}
+
+// TestRemoveTreeLeavesNoOrphans 逐层删除目录后不应残留孤儿 inode（曾因目录 nlink=2 而残留）。
+func TestRemoveTreeLeavesNoOrphans(t *testing.T) {
+	f, _ := mkfsMem(t, 512, FormatOptions{})
+	defer f.Close()
+	if err := f.MkdirAll("/a/b/c", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile("/a/b/c/x.txt", []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"/a/b/c/x.txt", "/a/b/c", "/a/b", "/a"} {
+		if err := f.Remove(p); err != nil {
+			t.Fatalf("删除 %s: %v", p, err)
+		}
+	}
+	rep, err := f.Fsck(false)
+	if err != nil || !rep.OK() {
+		t.Fatalf("体检异常: %v %v", err, rep.Errors)
+	}
+	if rep.Inodes != 1 {
+		t.Fatalf("删除干净后应只剩根 inode，实际 %d 个", rep.Inodes)
+	}
+	if rep.Extents != 0 {
+		t.Fatalf("数据 extent 未清空: %d", rep.Extents)
+	}
+}
+
+// TestFsckDetectsAndRepairsOrphan 手工制造孤儿 inode，体检要报出来，--repair 要清掉。
+func TestFsckDetectsAndRepairsOrphan(t *testing.T) {
+	f, _ := mkfsMem(t, 512, FormatOptions{})
+	defer f.Close()
+	if err := f.WriteFile("/o.txt", []byte("orphan data")); err != nil {
+		t.Fatal(err)
+	}
+	tx := f.Begin()
+	if err := tx.removeDirent(1, "o.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := f.Fsck(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK() {
+		t.Fatal("孤儿 inode 未被报出")
+	}
+	found := false
+	for _, e := range rep.Errors {
+		if strings.Contains(e, "孤儿") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("错误列表里没有孤儿相关项: %v", rep.Errors)
+	}
+
+	rep2, err := f.Fsck(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Repaired == 0 {
+		t.Fatal("修复数为 0")
+	}
+	rep3, err := f.Fsck(false)
+	if err != nil || !rep3.OK() {
+		t.Fatalf("修复后仍不干净: %v %v", err, rep3.Errors)
+	}
+	if rep3.Inodes != 1 || rep3.Extents != 0 {
+		t.Fatalf("修复后残留: inodes=%d extents=%d", rep3.Inodes, rep3.Extents)
+	}
 }
