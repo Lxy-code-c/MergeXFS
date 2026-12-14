@@ -6,6 +6,8 @@
 - 实测：顺序写 21–43 MiB/s、顺序读 285–579 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
 - 崩溃一致性：用"按写操作前缀重放"的方式，对**每一个可能的掉电点**都验证过（详见下文）
 
+仓库：<https://github.com/Lxy-code-c/MergeXFS> · 六平台二进制见 [Release](https://github.com/Lxy-code-c/MergeXFS/releases/tag/v0.1.0)
+
 ```
 $ mxfs mkfs disk.mxfs --size 64G --label 归档卷
 已创建 MergeXFS 卷: disk.mxfs
