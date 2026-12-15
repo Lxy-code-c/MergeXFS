@@ -10,17 +10,18 @@ import (
 
 // FsckReport 是体检结果。
 type FsckReport struct {
-	Gen        uint64
-	Depth      int
-	Keys       int
-	Inodes     int
-	Extents    int
-	DataBlocks int
-	Dirs       int
-	Symlinks   int
-	Snapshots  int
-	Errors     []string
-	Repaired   int
+	Gen         uint64
+	Depth       int
+	Keys        int
+	Inodes      int
+	Extents     int
+	DataBlocks  int
+	XattrChunks int
+	Dirs        int
+	Symlinks    int
+	Snapshots   int
+	Errors      []string
+	Repaired    int
 }
 
 func (r *FsckReport) OK() bool { return len(r.Errors) == 0 }
@@ -55,6 +56,7 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 	}
 	var dirents []direntRec
 
+	chunkSeen := map[uint64]map[uint64]int{}
 	var scanErr error
 	err := fs.tree.ScanAll(func(k btree.Key, v []byte) bool {
 		rep.Keys++
@@ -105,6 +107,17 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 				dirents = append(dirents, direntRec{dir: fmt.Sprint(k.Ino()), e: e})
 				refs[e.Ino]++
 			}
+		case 0x05: // 外置扩展属性分块
+			rep.XattrChunks++
+			if chunkSeen == nil {
+				chunkSeen = map[uint64]map[uint64]int{}
+			}
+			m := chunkSeen[k.Ino()]
+			if m == nil {
+				m = map[uint64]int{}
+				chunkSeen[k.Ino()] = m
+			}
+			m[k.Arg()] = len(v)
 		case 0x06:
 			rep.Snapshots++
 		}
@@ -170,6 +183,75 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 		}
 	}
 
+	// 外置扩展属性：块必须齐全、长度必须对得上；找不到块的属性只能丢，但要说清楚
+	blobRefs := map[uint64]bool{}
+	var inodeOrder []uint64
+	for ino := range inodeObjs {
+		inodeOrder = append(inodeOrder, ino)
+	}
+	sort.Slice(inodeOrder, func(i, j int) bool { return inodeOrder[i] < inodeOrder[j] })
+	for _, ino := range inodeOrder {
+		in := inodeObjs[ino]
+		if removed[ino] {
+			continue
+		}
+		for _, x := range in.Xattrs {
+			xid, size, ok := parseXattrMarker(x.Name, x.Value)
+			if !ok {
+				continue
+			}
+			blobRefs[xid] = true
+			bad := ""
+			if size > MaxXattrSize {
+				bad = fmt.Sprintf("声明大小 %s 超过上限", fmtSize(int(size)))
+			}
+			for i := 0; bad == "" && i < xattrChunks(size); i++ {
+				l, exists := chunkSeen[xid][uint64(i)]
+				if !exists {
+					bad = fmt.Sprintf("第 %d/%d 块丢失", i+1, xattrChunks(size))
+					break
+				}
+				if want := xattrChunkLen(size, i); l != want {
+					bad = fmt.Sprintf("第 %d 块长度 %d，应为 %d", i+1, l, want)
+				}
+			}
+			if bad == "" {
+				continue
+			}
+			rep.Errors = append(rep.Errors, fmt.Sprintf("inode %d 的扩展属性 %s 损坏：%s", ino, x.Name, bad))
+			if repair {
+				in.Xattrs = removeXattrByName(in.Xattrs, x.Name)
+				if err := tx.putInode(in); err == nil {
+					for i := 0; i < xattrChunks(size); i++ {
+						tx.fs.tree.Delete(btreeXattrKey(xid, uint64(i)))
+					}
+					rep.Repaired++
+				} else {
+					rep.Errors = append(rep.Errors, fmt.Sprintf("修复 inode %d 属性 %s 失败：%v", ino, x.Name, err))
+				}
+			}
+		}
+	}
+
+	// 反向：没有任何 inode 引用的分块就是垃圾（外置属性被覆盖/删除时理应一起删掉）
+	var orphanXids []uint64
+	for xid := range chunkSeen {
+		if !blobRefs[xid] {
+			orphanXids = append(orphanXids, xid)
+		}
+	}
+	sort.Slice(orphanXids, func(i, j int) bool { return orphanXids[i] < orphanXids[j] })
+	for _, xid := range orphanXids {
+		rep.Errors = append(rep.Errors, fmt.Sprintf("孤儿扩展属性块组 xid=%d（无 inode 引用）", xid))
+		if repair {
+			for idx := range chunkSeen[xid] {
+				if _, err := tx.fs.tree.Delete(btreeXattrKey(xid, idx)); err == nil {
+					rep.Repaired++
+				}
+			}
+		}
+	}
+
 	if repair && rep.Repaired > 0 {
 		if err := tx.Commit(); err != nil {
 			return nil, err
@@ -177,6 +259,16 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 	}
 	sort.Strings(rep.Errors)
 	return rep, nil
+}
+
+func removeXattrByName(xs []Xattr, name string) []Xattr {
+	out := xs[:0]
+	for _, x := range xs {
+		if x.Name != name {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 func parseU64(s string) uint64 {

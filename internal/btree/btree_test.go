@@ -197,6 +197,13 @@ func min(a, b int) int {
 // checkInvariants 走查整棵树，验证节点容量与键/值/子指针一致性。
 func checkInvariants(tr *Tree) string {
 	var bad string
+	seen := map[uint64]bool{}
+	_ = tr.WalkNodes(func(n RunNode) {
+		if seen[n.Ptr] && bad == "" {
+			bad = fmt.Sprintf("节点 %d 在树中出现两次（子指针重复）", n.Ptr)
+		}
+		seen[n.Ptr] = true
+	})
 	tr.WalkNodes(func(n RunNode) {})
 	var walk func(*Node)
 	walk = func(n *Node) {

@@ -36,28 +36,37 @@ func TestTruncateZeroesTail(t *testing.T) {
 	}
 }
 
-// TestXattrLimitClearError 扩展属性放不下时，必须是可读的报错，且原有属性不受影响。
+// TestXattrLimitClearError 超上限的扩展属性必须是可读的报错，且原有属性不受影响。
 func TestXattrLimitClearError(t *testing.T) {
-	f, _ := mkfsMem(t, 256, FormatOptions{})
+	f, _ := mkfsMem(t, 512, FormatOptions{})
 	defer f.Close()
 
 	if err := f.WriteFile("/x", []byte("hi")); err != nil {
 		t.Fatal(err)
 	}
+	// 多个大属性现在会走外置存储，都能成功
 	big := bytes.Repeat([]byte("a"), 3000)
 	if err := f.SetXattr("/x", "user.big", big); err != nil {
 		t.Fatalf("3000 字节属性应当能存下: %v", err)
 	}
-	err := f.SetXattr("/x", "user.another", bytes.Repeat([]byte("b"), 2000))
+	another := bytes.Repeat([]byte("b"), 2000)
+	if err := f.SetXattr("/x", "user.another", another); err != nil {
+		t.Fatalf("第二个大属性应当走外置存储成功: %v", err)
+	}
+	// 超过单条上限才报错，而且要说清是哪个属性、上限多少
+	err := f.SetXattr("/x", "user.tooBig", make([]byte, MaxXattrSize+1))
 	if err == nil {
-		t.Fatal("两个大属性超出 inode 记录上限，应当报错")
+		t.Fatal("超过 16 MiB 的属性应当报错")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "扩展属性过大") || !strings.Contains(msg, "user.another") {
+	if !strings.Contains(msg, "扩展属性过大") || !strings.Contains(msg, "user.tooBig") || !strings.Contains(msg, "上限") {
 		t.Fatalf("报错没说清是哪个属性超限: %v", err)
 	}
 	if v, err := f.GetXattr("/x", "user.big"); err != nil || !bytes.Equal(v, big) {
 		t.Fatalf("失败的设置把原有属性弄丢了: %v", err)
+	}
+	if v, err := f.GetXattr("/x", "user.another"); err != nil || !bytes.Equal(v, another) {
+		t.Fatalf("第二个大属性读回来不对: %v", err)
 	}
 	if rep, err := f.Fsck(false); err != nil || !rep.OK() {
 		t.Fatalf("体检失败: %v %v", err, rep.Errors)

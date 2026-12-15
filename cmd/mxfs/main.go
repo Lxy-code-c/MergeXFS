@@ -38,7 +38,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs link <镜像> <已存在路径> <新路径>
   mxfs symlink <镜像> <目标> <链接路径>
   mxfs truncate <镜像> <路径> <新大小>   # 截断/扩展（扩展部分是稀疏空洞）
-  mxfs xattr-set <镜像> <路径> <属性名> <值>
+  mxfs xattr-set <镜像> <路径> <属性名> <值> | --from <本地文件>
   mxfs xattr-get <镜像> <路径> <属性名>
   mxfs extents <镜像> <路径>            # 打印数据块映射（诊断用）
   mxfs df   <镜像>
@@ -499,6 +499,10 @@ func cmdStat(f *fs.FS, args []string) error {
 	if len(in.Xattrs) > 0 {
 		fmt.Printf(" 扩展属性  :\n")
 		for _, x := range in.Xattrs {
+			if n, ok := fs.IsXattrBlob(x.Value); ok {
+				fmt.Printf("   %s = <外置 %d 字节>\n", x.Name, n)
+				continue
+			}
 			fmt.Printf("   %s = %q\n", x.Name, x.Value)
 		}
 	}
@@ -769,10 +773,31 @@ func cmdSymlink(f *fs.FS, args []string) error {
 }
 
 func cmdXattrSet(f *fs.FS, args []string) error {
-	if len(args) < 3 {
-		return fmt.Errorf("用法: mxfs xattr-set <镜像> <路径> <名> <值>")
+	from := ""
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--from" && i+1 < len(args) {
+			from = args[i+1]
+			i++
+			continue
+		}
+		rest = append(rest, args[i])
 	}
-	return f.SetXattr(args[0], args[1], []byte(args[2]))
+	if len(rest) < 2 || (from == "" && len(rest) < 3) {
+		return fmt.Errorf("用法: mxfs xattr-set <镜像> <路径> <名> <值>（大属性用 --from <本地文件>）")
+	}
+	if from == "" {
+		return f.SetXattr(rest[0], rest[1], []byte(rest[2]))
+	}
+	data, err := os.ReadFile(from)
+	if err != nil {
+		return fmt.Errorf("读取属性值文件失败: %w", err)
+	}
+	if err := f.SetXattr(rest[0], rest[1], data); err != nil {
+		return err
+	}
+	fmt.Printf("已写入扩展属性 %s（%s）\n", rest[1], humanBytes(int64(len(data))))
+	return nil
 }
 
 func cmdXattrGet(f *fs.FS, args []string) error {
@@ -836,8 +861,8 @@ func cmdFsck(f *fs.FS, args []string) error {
 		return err
 	}
 	fmt.Printf("MergeXFS 体检报告 (gen %d)\n", rep.Gen)
-	fmt.Printf("  树高 %d，键 %d 个：inode %d（目录 %d，符号链接 %d），extent %d，数据块校验 %d，快照 %d\n",
-		rep.Depth, rep.Keys, rep.Inodes, rep.Dirs, rep.Symlinks, rep.Extents, rep.DataBlocks, rep.Snapshots)
+	fmt.Printf("  树高 %d，键 %d 个：inode %d（目录 %d，符号链接 %d），extent %d，数据块校验 %d，扩展属性块 %d，快照 %d\n",
+		rep.Depth, rep.Keys, rep.Inodes, rep.Dirs, rep.Symlinks, rep.Extents, rep.DataBlocks, rep.XattrChunks, rep.Snapshots)
 	if rep.Repaired > 0 {
 		fmt.Printf("  已修复项: %d\n", rep.Repaired)
 	}

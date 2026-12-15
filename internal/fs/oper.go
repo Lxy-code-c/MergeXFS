@@ -2,6 +2,8 @@ package fs
 
 // 本文件提供基于 inode 号的接口，供 FUSE/其他宿主适配层调用。
 
+import "fmt"
+
 // ExtentInfo 是对外暴露的数据块描述（诊断用）。
 type ExtentInfo struct {
 	Phys      [2]uint64
@@ -401,41 +403,62 @@ func (fs *FS) updateInodeIno(ino uint64, fn func(*Inode)) error {
 	return tx.Commit()
 }
 
-// SetXattrIno / GetXattrIno
+// SetXattrIno / GetXattrIno / RemoveXattrIno
 func (fs *FS) SetXattrIno(ino uint64, name string, value []byte) error {
-	return fs.updateInodeIno(ino, func(in *Inode) {
-		for i := range in.Xattrs {
-			if in.Xattrs[i].Name == name {
-				in.Xattrs[i].Value = append([]byte(nil), value...)
-				return
-			}
+	if name == "" || len(name) > MaxNameLen {
+		return fmt.Errorf("%w: 扩展属性名长度 1–%d 字节", ErrInvalid, MaxNameLen)
+	}
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
 		}
-		in.Xattrs = append(in.Xattrs, Xattr{Name: name, Value: append([]byte(nil), value...)})
-	})
+	}()
+	in, err := tx.getInode(ino)
+	if err != nil {
+		return err
+	}
+	if err := tx.setXattrCore(in, name, value); err != nil {
+		return err
+	}
+	if err := tx.putInode(in); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (fs *FS) GetXattrIno(ino uint64, name string) ([]byte, error) {
-	in, err := fs.StatIno(ino)
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	in, err := tx.getInode(ino)
 	if err != nil {
 		return nil, err
 	}
 	for _, x := range in.Xattrs {
 		if x.Name == name {
-			return x.Value, nil
+			return tx.getXattrValue(x)
 		}
 	}
 	return nil, ErrNotFound
 }
 
-// RemoveXattrIno 删除扩展属性。
+// RemoveXattrIno 删除扩展属性（外置块一并回收）。
 func (fs *FS) RemoveXattrIno(ino uint64, name string) error {
-	return fs.updateInodeIno(ino, func(in *Inode) {
-		out := in.Xattrs[:0]
-		for _, x := range in.Xattrs {
-			if x.Name != name {
-				out = append(out, x)
-			}
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
 		}
-		in.Xattrs = out
-	})
+	}()
+	in, err := tx.getInode(ino)
+	if err != nil {
+		return err
+	}
+	if err := tx.removeXattrCore(in, name); err != nil {
+		return err
+	}
+	if err := tx.putInode(in); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

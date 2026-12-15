@@ -284,17 +284,15 @@ func (t *Tree) Put(k Key, v []byte) error {
 }
 
 func (t *Tree) putLocked(k Key, v []byte) error {
-	path := make([]*Node, 0, 4)
+	path := []*Node{t.root}
+	t.root.Dirty = true
 	n := t.root
-	n.Dirty = true
-	path = append(path, n)
 	for n.Level > 0 {
 		idx := n.childIndex(k)
 		c, err := t.load(n.Child[idx])
 		if err != nil {
 			return err
 		}
-		c.parent, c.pidx = n, idx
 		c.Dirty = true
 		path = append(path, c)
 		n = c
@@ -302,45 +300,18 @@ func (t *Tree) putLocked(k Key, v []byte) error {
 	i := n.find(k)
 	if i < len(n.Keys) && n.Keys[i].Equal(k) {
 		n.Vals[i] = v
-		if err := t.rebalance(path); err != nil {
-			return err
-		}
-		t.refreshSeparators(path)
-		return nil
+	} else {
+		n.Keys = append(n.Keys, Key{})
+		copy(n.Keys[i+1:], n.Keys[i:])
+		n.Keys[i] = k
+		n.Vals = append(n.Vals, nil)
+		copy(n.Vals[i+1:], n.Vals[i:])
+		n.Vals[i] = v
 	}
-	n.Keys = append(n.Keys, Key{})
-	copy(n.Keys[i+1:], n.Keys[i:])
-	n.Keys[i] = k
-	n.Vals = append(n.Vals, nil)
-	copy(n.Vals[i+1:], n.Vals[i:])
-	n.Vals[i] = v
-	if err := t.rebalance(path); err != nil {
-		return err
-	}
-	t.refreshSeparators(path)
-	return nil
+	return t.rebalance(path)
 }
 
-// refreshSeparators 自底向上把子节点的首键回填到父节点的分隔键。
-// 插入更小的键、分裂、合并之后都必须调用，否则查找会走到错误子树。
-func (t *Tree) refreshSeparators(path []*Node) {
-	for i := len(path) - 1; i >= 1; i-- {
-		c, p := path[i], path[i-1]
-		if c.parent != nil {
-			p = c.parent
-		}
-		idx := c.pidx
-		if idx < 0 || idx >= len(p.Keys) || len(c.Keys) == 0 {
-			continue
-		}
-		if !p.Keys[idx].Equal(c.Keys[0]) {
-			p.Keys[idx] = c.Keys[0]
-			p.Dirty = true
-		}
-	}
-}
-
-// PutMany 批量写入（一次路径标记，减少开销）。
+// PutMany 批量写入。
 func (t *Tree) PutMany(kvs []struct {
 	K Key
 	V []byte
@@ -355,137 +326,131 @@ func (t *Tree) PutMany(kvs []struct {
 	return nil
 }
 
-// rebalance 自底向上处理分裂。
+// rebalance 自底向上处理溢出：把超限节点按顺序切成若干块（每块都装得下），
+// 整体替换父节点里的原位置；父节点若因此超限就继续向上，必要时加一层新根。
+//
+// 之所以不是"二分一刀"：一条记录本身可能很大（例如带十几 KB 扩展属性的 inode
+// 记录），大记录落在节点中间时两侧都不合尺寸，必须切成多于两块。
 func (t *Tree) rebalance(path []*Node) error {
 	for i := len(path) - 1; i >= 0; i-- {
 		n := path[i]
-		if n.size() <= disk.PayloadSize {
-			return nil
+		if i > 0 && len(n.Keys) > 0 {
+			p := path[i-1]
+			if idx := childIndex(p, n.Ptr); idx >= 0 && idx < len(p.Keys) && !p.Keys[idx].Equal(n.Keys[0]) {
+				p.Keys[idx] = n.Keys[0]
+				p.Dirty = true
+			}
 		}
-		if n == t.root {
+		if n.size() <= disk.PayloadSize {
+			continue
+		}
+		parts, err := t.splitNode(n)
+		if err != nil {
+			return err
+		}
+		if i == 0 {
 			nr := &Node{Level: n.Level + 1, Dirty: true}
 			nr.Ptr = t.newVirt(nr)
-			n.parent, n.pidx = nr, 0
-			right := t.split(n)
-			if right == nil {
-				return fmt.Errorf("键值过大，单条记录超过节点容量")
+			nr.Keys = make([]Key, len(parts))
+			nr.Child = make([]uint64, len(parts))
+			for j, part := range parts {
+				nr.Keys[j] = part.Keys[0]
+				nr.Child[j] = part.Ptr
 			}
-			right.parent, right.pidx = nr, 1
-			nr.Keys = []Key{n.Keys[0], right.Keys[0]}
-			nr.Child = []uint64{n.Ptr, right.Ptr}
 			t.root = nr
-			return nil
+			path = []*Node{nr}
+			i = 1
+			continue
 		}
-		p := n.parent
-		if p == nil {
-			return fmt.Errorf("内部错误：节点缺少父指针")
+		p := path[i-1]
+		idx := childIndex(p, n.Ptr)
+		if idx < 0 {
+			return fmt.Errorf("内部错误：父节点里找不到子块 %d", n.Ptr)
 		}
-		right := t.split(n)
-		if right == nil {
-			return fmt.Errorf("键值过大，单条记录超过节点容量")
+		kids := make([]uint64, 0, len(p.Child)+len(parts)-1)
+		keys := make([]Key, 0, len(p.Keys)+len(parts)-1)
+		kids = append(kids, p.Child[:idx]...)
+		keys = append(keys, p.Keys[:idx]...)
+		for _, part := range parts {
+			kids = append(kids, part.Ptr)
+			keys = append(keys, part.Keys[0])
 		}
-		idx := n.pidx + 1
-		p.Keys = append(p.Keys, Key{})
-		copy(p.Keys[idx+1:], p.Keys[idx:])
-		p.Keys[idx] = right.Keys[0]
-		p.Child = append(p.Child, 0)
-		copy(p.Child[idx+1:], p.Child[idx:])
-		p.Child[idx] = right.Ptr
-		right.parent, right.pidx = p, idx
+		kids = append(kids, p.Child[idx+1:]...)
+		keys = append(keys, p.Keys[idx+1:]...)
+		p.Child, p.Keys = kids, keys
 		p.Dirty = true
-		for j := idx + 1; j < len(p.Child); j++ {
-			if ch, ok := t.lookup(p.Child[j]); ok {
-				ch.pidx = j
-			}
-		}
 	}
 	return nil
 }
 
-func (t *Tree) lookup(ptr uint64) (*Node, bool) {
-	if ptr >= virtBase {
-		n, ok := t.virtual[ptr]
-		return n, ok
-	}
-	n, ok := t.cache[ptr]
-	return n, ok
-}
-
-func itemSize(n *Node, i int) int {
+// splitNode 把超限节点按顺序切成若干块，第一块复用 n 本身（保留块号）。
+func (t *Tree) splitNode(n *Node) ([]*Node, error) {
+	keys := append([]Key(nil), n.Keys...)
+	var vals [][]byte
+	var kids []uint64
 	if n.Level == 0 {
-		return leafOvhd + len(n.Vals[i])
-	}
-	return internalSz
-}
-
-// splitPoint 按字节大小选择最优分裂点，保证两侧都放得下。
-func splitPoint(n *Node) (int, bool) {
-	cnt := len(n.Keys)
-	prefix := make([]int, cnt+1)
-	prefix[0] = NodeHdr
-	for i := 0; i < cnt; i++ {
-		prefix[i+1] = prefix[i] + itemSize(n, i)
-	}
-	total := prefix[cnt]
-	best, bestDiff := 0, 1<<30
-	for k := 1; k < cnt; k++ {
-		l := prefix[k]
-		r := NodeHdr + (total - prefix[k])
-		if l > disk.PayloadSize || r > disk.PayloadSize {
-			continue
-		}
-		d := l - r
-		if d < 0 {
-			d = -d
-		}
-		if d < bestDiff {
-			bestDiff, best = d, k
-		}
-	}
-	return best, best > 0
-}
-
-// split 把 n 的后半部分拆成新节点（新节点用虚拟块号）。失败返回 nil 表示单项过大。
-func (t *Tree) split(n *Node) *Node {
-	half, ok := splitPoint(n)
-	if !ok {
-		return nil
-	}
-	right := &Node{Level: n.Level, Dirty: true}
-	right.Ptr = t.newVirt(right)
-	right.Keys = append(right.Keys, n.Keys[half:]...)
-	if n.Level == 0 {
-		right.Vals = append(right.Vals, n.Vals[half:]...)
-		n.Keys = n.Keys[:half]
-		n.Vals = n.Vals[:half]
+		vals = append([][]byte(nil), n.Vals...)
 	} else {
-		right.Child = append(right.Child, n.Child[half:]...)
-		n.Keys = n.Keys[:half]
-		n.Child = n.Child[:half]
-		for j, c := range right.Child {
-			if ch, ok := t.lookup(c); ok {
-				ch.parent, ch.pidx = right, j
+		kids = append([]uint64(nil), n.Child...)
+	}
+	var parts []*Node
+	for i := 0; i < len(keys); {
+		part := n
+		if len(parts) > 0 {
+			part = &Node{Level: n.Level}
+			part.Ptr = t.newVirt(part)
+		}
+		part.Keys, part.Vals, part.Child = nil, nil, nil
+		size := NodeHdr
+		for i < len(keys) {
+			isz := internalSz
+			if n.Level == 0 {
+				isz = leafOvhd + len(vals[i])
 			}
+			if size+isz > disk.PayloadSize {
+				if len(part.Keys) == 0 {
+					return nil, fmt.Errorf("单条记录 %d 字节，超过节点容量 %d", isz, disk.PayloadSize)
+				}
+				break
+			}
+			part.Keys = append(part.Keys, keys[i])
+			if n.Level == 0 {
+				part.Vals = append(part.Vals, vals[i])
+			} else {
+				part.Child = append(part.Child, kids[i])
+			}
+			size += isz
+			i++
+		}
+		part.Dirty = true
+		parts = append(parts, part)
+	}
+	return parts, nil
+}
+
+// childIndex 返回子块在父节点 Child 里的下标，找不到返回 -1。
+func childIndex(p *Node, ptr uint64) int {
+	for i, c := range p.Child {
+		if c == ptr {
+			return i
 		}
 	}
-	return right
+	return -1
 }
 
 // Delete 删除键，返回是否命中。
 func (t *Tree) Delete(k Key) (bool, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	path := make([]*Node, 0, 4)
+	path := []*Node{t.root}
+	t.root.Dirty = true
 	n := t.root
-	n.Dirty = true
-	path = append(path, n)
 	for n.Level > 0 {
 		idx := n.childIndex(k)
 		c, err := t.load(n.Child[idx])
 		if err != nil {
 			return false, err
 		}
-		c.parent, c.pidx = n, idx
 		c.Dirty = true
 		path = append(path, c)
 		n = c
@@ -496,114 +461,48 @@ func (t *Tree) Delete(k Key) (bool, error) {
 	}
 	n.Keys = append(n.Keys[:i], n.Keys[i+1:]...)
 	n.Vals = append(n.Vals[:i], n.Vals[i+1:]...)
-	t.fixup(path)
+	for j := len(path) - 1; j >= 1; j-- {
+		c, p := path[j], path[j-1]
+		idx := childIndex(p, c.Ptr)
+		if idx < 0 {
+			return true, nil
+		}
+		if len(c.Keys) == 0 {
+			p.Child = append(p.Child[:idx], p.Child[idx+1:]...)
+			p.Keys = append(p.Keys[:idx], p.Keys[idx+1:]...)
+			t.drop(c)
+		} else if idx < len(p.Keys) && !p.Keys[idx].Equal(c.Keys[0]) {
+			p.Keys[idx] = c.Keys[0]
+		}
+		p.Dirty = true
+	}
+	for t.root.Level > 0 {
+		if len(t.root.Child) == 1 {
+			c, err := t.load(t.root.Child[0])
+			if err != nil {
+				return true, err
+			}
+			c.Dirty = true
+			t.root = c
+			continue
+		}
+		if len(t.root.Child) == 0 {
+			leaf := &Node{Level: 0, Dirty: true}
+			leaf.Ptr = t.newVirt(leaf)
+			t.root = leaf
+		}
+		break
+	}
 	return true, nil
 }
 
-var debugFixup func(msg string)
-
-func (t *Tree) fixup(path []*Node) {
-	for i := len(path) - 1; i >= 0; i-- {
-		n := path[i]
-		if n == t.root {
-			for n.Level > 0 && len(n.Child) == 1 {
-				c, err := t.load(n.Child[0])
-				if err != nil {
-					return
-				}
-				c.parent, c.pidx, c.Dirty = nil, 0, true
-				t.root = c
-				n = c
-			}
-			if n.Level > 0 && len(n.Child) == 0 {
-				leaf := &Node{Level: 0, Dirty: true}
-				leaf.Ptr = t.newVirt(leaf)
-				t.root = leaf
-			}
-			continue
-		}
-		p := n.parent
-		if p == nil {
-			continue
-		}
-		if len(n.Keys) == 0 {
-			p.Keys = append(p.Keys[:n.pidx], p.Keys[n.pidx+1:]...)
-			p.Child = append(p.Child[:n.pidx], p.Child[n.pidx+1:]...)
-			t.drop(n)
-			t.fixParents(p)
-			p.Dirty = true
-			continue
-		}
-		if surv, idx, ok := t.tryMerge(n, p); ok {
-			if idx < len(p.Keys) && len(surv.Keys) > 0 && !p.Keys[idx].Equal(surv.Keys[0]) {
-				p.Keys[idx] = surv.Keys[0]
-				p.Dirty = true
-			}
-			continue
-		}
-		if n.pidx < len(p.Keys) && !p.Keys[n.pidx].Equal(n.Keys[0]) {
-			p.Keys[n.pidx] = n.Keys[0]
-			p.Dirty = true
-		}
-	}
-}
-
-func (t *Tree) fixParents(p *Node) {
-	if p.Level == 0 {
-		return
-	}
-	for i, c := range p.Child {
-		if ch, ok := t.lookup(c); ok {
-			ch.parent, ch.pidx = p, i
-		}
-	}
-}
-
+// drop 把节点从缓存里摘掉。
 func (t *Tree) drop(n *Node) {
 	if n.Ptr >= virtBase {
 		delete(t.virtual, n.Ptr)
 	} else if n.Ptr != 0 {
 		delete(t.cache, n.Ptr)
 	}
-	n.parent = nil
-}
-
-func (t *Tree) tryMerge(n, p *Node) (*Node, int, bool) {
-	for _, ci := range []int{n.pidx + 1, n.pidx - 1} {
-		if ci < 0 || ci >= len(p.Child) {
-			continue
-		}
-		sib, ok := t.lookup(p.Child[ci])
-		if !ok {
-			var err error
-			sib, err = t.load(p.Child[ci])
-			if err != nil {
-				continue
-			}
-		}
-		sib.parent, sib.pidx = p, ci
-		left, right, rmIdx, keepIdx := n, sib, ci, n.pidx
-		if ci < n.pidx {
-			left, right, rmIdx, keepIdx = sib, n, n.pidx, ci
-		}
-		if left.size()+right.size()-NodeHdr > disk.PayloadSize {
-			continue
-		}
-		left.Keys = append(left.Keys, right.Keys...)
-		if left.Level == 0 {
-			left.Vals = append(left.Vals, right.Vals...)
-		} else {
-			left.Child = append(left.Child, right.Child...)
-		}
-		left.Dirty = true
-		p.Keys = append(p.Keys[:rmIdx], p.Keys[rmIdx+1:]...)
-		p.Child = append(p.Child[:rmIdx], p.Child[rmIdx+1:]...)
-		p.Dirty = true
-		t.drop(right)
-		t.fixParents(p)
-		return left, keepIdx, true
-	}
-	return nil, 0, false
 }
 
 // Scan 遍历 [lo, hi)；hi 为 nil 表示无上界。
@@ -648,61 +547,55 @@ func (t *Tree) scanNode(n *Node, lo Key, hi *Key, fn func(k Key, v []byte) bool)
 }
 
 // Commit 把脏节点自底向上写到新块，返回新根指针。
+//
+// 自底向上写、父节点最后写，保证父节点里的子块号一定是最新的；
+// 只有真正变动的节点（自身脏或子节点换了块）才会落盘。
 func (t *Tree) Commit(w Writer) (uint64, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-
-	dirty := map[*Node]bool{}
-	add := func(n *Node) {
-		if !dirty[n] {
-			dirty[n] = true
+	var write func(n *Node) (uint64, bool, error)
+	write = func(n *Node) (uint64, bool, error) {
+		changed := n.Dirty
+		if n.Level > 0 {
+			for i := range n.Child {
+				ch, err := t.load(n.Child[i])
+				if err != nil {
+					return 0, false, err
+				}
+				ptr, chMoved, err := write(ch)
+				if err != nil {
+					return 0, false, err
+				}
+				if chMoved {
+					n.Child[i] = ptr
+					changed = true
+				}
+			}
 		}
-		n.Dirty = true
-	}
-	for _, n := range t.cache {
-		if n.Dirty {
-			add(n)
+		if !changed && n.Ptr != 0 && n.Ptr < virtBase {
+			return n.Ptr, false, nil
 		}
-	}
-	for _, n := range t.virtual {
-		if n.Dirty {
-			add(n)
-		}
-	}
-	if t.root.Dirty {
-		add(t.root)
-	}
-	for n := range dirty {
-		for a := n.parent; a != nil; a = a.parent {
-			add(a)
-		}
-	}
-	list := make([]*Node, 0, len(dirty))
-	for n := range dirty {
-		list = append(list, n)
-	}
-	sort.SliceStable(list, func(i, j int) bool { return list[i].Level < list[j].Level })
-
-	for _, n := range list {
 		data := encodeNode(n)
 		ptr, err := w.AllocWrite(data)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		old := n.Ptr
-		n.Ptr = ptr
-		n.Dirty = false
-		if old >= virtBase {
-			delete(t.virtual, old)
-		} else if old != 0 {
-			delete(t.cache, old)
+		if n.Ptr >= virtBase {
+			delete(t.virtual, n.Ptr)
+		} else if n.Ptr != 0 {
+			delete(t.cache, n.Ptr)
 		}
+		n.Ptr, n.Dirty = ptr, false
 		t.cache[ptr] = n
-		if p := n.parent; p != nil && n.pidx < len(p.Child) {
-			p.Child[n.pidx] = ptr
-		}
+		return ptr, true, nil
 	}
-	return t.root.Ptr, nil
+	ptr, _, err := write(t.root)
+	if err != nil {
+		return 0, err
+	}
+	t.root.Ptr = ptr
+	t.virtual = map[uint64]*Node{}
+	return ptr, nil
 }
 
 // SetRoot 切换根（快照回滚），清空缓存。

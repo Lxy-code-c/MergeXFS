@@ -320,16 +320,43 @@ def _():
     mx("cat", p, "/dangling", ok=False)
 
 
-@case("meta", "扩展属性过大要报清是哪个、原有属性不能丢")
+@case("meta", "大扩展属性（资源分支）能存能读，多个大属性都走外置")
 def _():
     p = img("xb.mxfs")
     mx("put", p, wf("xb.bin", b"x"), "/x")
     mx("xattr-set", p, "/x", "user.big", "a" * 3000)
-    q = mx("xattr-set", p, "/x", "user.more", "b" * 2200, ok=False)
-    assert err_has(q, "扩展属性过大") and err_has(q, "user.more"), q.stderr.decode()
-    assert b"a" * 3000 in mx("xattr-get", p, "/x", "user.big").stdout, "失败的写入把原有属性冲掉了"
+    mx("xattr-set", p, "/x", "user.more", "b" * 2200)
+    assert b"a" * 3000 in mx("xattr-get", p, "/x", "user.big").stdout, "第一个大属性读回不一致"
+    assert b"b" * 2200 in mx("xattr-get", p, "/x", "user.more").stdout, "第二个大属性读回不一致"
     q = mx("xattr-get", p, "/x", "user.none", ok=False)
     assert err_has(q, "扩展属性不存在"), q.stderr.decode()
+    mx("fsck", p)
+
+
+@case("meta", "2 MiB 扩展属性（--from）能往返，stat 标出外置，fsck 干净")
+def _():
+    p = img("xblob.mxfs")
+    mx("put", p, wf("xblob.bin", b"x"), "/x")
+    blob = wf("xblob.bin", bytes((i * 37 + 11) % 251 for i in range(2 * 1024 * 1024)))
+    mx("xattr-set", p, "/x", "user.resourcefork", "--from", blob)
+    got = mx("xattr-get", p, "/x", "user.resourcefork").stdout
+    want = open(blob, "rb").read()
+    assert got[: len(want)] == want and len(got) - len(want) <= 1, f"读回长度 {len(got)}，期望 {len(want)}"
+    st = mx("stat", p, "/x").stdout.decode()
+    assert "外置" in st and "2" in st, st
+    mx("fsck", p)
+
+
+@case("meta", "超过 16 MiB 的扩展属性要报清名字和上限")
+def _():
+    p = img("xbig.mxfs")
+    mx("put", p, wf("xbig.bin", b"x"), "/x")
+    mx("xattr-set", p, "/x", "user.keep", "keep-me")
+    huge = wf("xbig.bin", b"z" * (17 * 1024 * 1024))
+    q = mx("xattr-set", p, "/x", "user.huge", "--from", huge, ok=False)
+    assert err_has(q, "扩展属性过大") and err_has(q, "user.huge"), q.stderr.decode()
+    assert err_has(q, "上限"), q.stderr.decode()
+    assert b"keep-me" in mx("xattr-get", p, "/x", "user.keep").stdout, "失败的写入把原有属性冲掉了"
     mx("fsck", p)
 
 

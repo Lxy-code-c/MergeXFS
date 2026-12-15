@@ -192,6 +192,9 @@ func (tx *Txn) deleteInodeForce(in *Inode) error {
 	if _, err := fs.tree.Delete(btreeSymlinkKey(in.Ino)); err != nil {
 		return err
 	}
+	if err := tx.deleteXattrsChunks(in); err != nil {
+		return err
+	}
 	_, err := fs.tree.Delete(btreeInodeKey(in.Ino))
 	return err
 }
@@ -411,63 +414,58 @@ func (fs *FS) SetXattr(path, name string, value []byte) error {
 	if name == "" || len(name) > MaxNameLen {
 		return fmt.Errorf("%w: 扩展属性名长度 1–%d 字节", ErrInvalid, MaxNameLen)
 	}
-	return fs.updateInodeE(path, func(in *Inode) error {
-		// 先按"改完之后的样子"编码一遍再决定是否落盘。
-		// 直接改内存再依赖树报错的话，错误信息只会是"键值过大"，用户不知道是哪个属性、
-		// 也不知道该删掉谁；而且改坏后的 inode 只能靠回滚兜住。
-		probe := *in
-		probe.Xattrs = make([]Xattr, len(in.Xattrs))
-		copy(probe.Xattrs, in.Xattrs)
-		found := false
-		for i := range probe.Xattrs {
-			if probe.Xattrs[i].Name == name {
-				probe.Xattrs[i].Value = value
-				found = true
-				break
-			}
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
 		}
-		if !found {
-			probe.Xattrs = append(probe.Xattrs, Xattr{Name: name, Value: value})
-		}
-		rec := probe.encode()
-		if len(rec) > maxRecordValue {
-			total := 0
-			for _, x := range probe.Xattrs {
-				total += len(x.Value)
-			}
-			return fmt.Errorf(
-				"扩展属性过大: %s 设成 %s 后，该文件扩展属性合计 %s，inode 记录 %s 超过上限 %s；"+
-					"大属性请改用文件存放（当前版本扩展属性全部内联在 inode 里）",
-				name, fmtSize(len(value)), fmtSize(total), fmtSize(len(rec)), fmtSize(maxRecordValue))
-		}
-		in.Xattrs = probe.Xattrs
-		return nil
-	})
+	}()
+	in, err := tx.resolve(path)
+	if err != nil {
+		return err
+	}
+	if err := tx.setXattrCore(in, name, value); err != nil {
+		return err
+	}
+	if err := tx.putInode(in); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (fs *FS) GetXattr(path, name string) ([]byte, error) {
-	in, err := fs.Stat(path)
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	in, err := tx.resolve(path)
 	if err != nil {
 		return nil, err
 	}
 	for _, x := range in.Xattrs {
 		if x.Name == name {
-			return x.Value, nil
+			return tx.getXattrValue(x)
 		}
 	}
 	return nil, ErrNotFound
 }
 
 func (fs *FS) RemoveXattr(path, name string) error {
-	return fs.updateInode(path, func(in *Inode) {
-		out := in.Xattrs[:0]
-		for _, x := range in.Xattrs {
-			if x.Name != name {
-				out = append(out, x)
-			}
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
 		}
-		in.Xattrs = out
-	})
+	}()
+	in, err := tx.resolve(path)
+	if err != nil {
+		return err
+	}
+	if err := tx.removeXattrCore(in, name); err != nil {
+		return err
+	}
+	if err := tx.putInode(in); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // TruncatePath 按路径截断。

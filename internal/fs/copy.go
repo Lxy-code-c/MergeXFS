@@ -81,7 +81,11 @@ func (tx *Txn) copyToDepth(src *Inode, dst string, recursive bool, depth int) er
 		if err != nil {
 			return err
 		}
-		child.Xattrs = append([]Xattr(nil), src.Xattrs...)
+		xs, err := tx.cloneXattrs(src.Xattrs)
+		if err != nil {
+			return err
+		}
+		child.Xattrs = xs
 		if err := tx.putInode(child); err != nil {
 			return err
 		}
@@ -121,7 +125,11 @@ func (tx *Txn) copyToDepth(src *Inode, dst string, recursive bool, depth int) er
 			return err
 		}
 		child.Size = uint64(len(v))
-		child.Xattrs = append([]Xattr(nil), src.Xattrs...)
+		xs, err := tx.cloneXattrs(src.Xattrs)
+		if err != nil {
+			return err
+		}
+		child.Xattrs = xs
 		if err := tx.putInode(child); err != nil {
 			return err
 		}
@@ -133,7 +141,11 @@ func (tx *Txn) copyToDepth(src *Inode, dst string, recursive bool, depth int) er
 			return err
 		}
 		child.Size = src.Size
-		child.Xattrs = append([]Xattr(nil), src.Xattrs...)
+		xs, err := tx.cloneXattrs(src.Xattrs)
+		if err != nil {
+			return err
+		}
+		child.Xattrs = xs
 		lo := btreeExtentKey(src.Ino, 0)
 		hi := prefixEnd(btree.TExtent, src.Ino)
 		type kv struct {
