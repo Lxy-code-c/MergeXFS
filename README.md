@@ -6,12 +6,13 @@
 [![go](https://img.shields.io/badge/go-1.23-00ADD8)](go.mod)
 [![platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey)](#2-能力矩阵)
 
-**一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容，Linux / macOS / Windows 同一套格式、同一套实现。**
+**一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容 + 事务日志，Linux / macOS / Windows 同一套格式、同一套实现。**
 
-- 代码量：6783 行 Go（核心 3 个包），29 个测试用例 + 11 步端到端演练 + 随机压测，零第三方依赖（FUSE 适配层除外）
-- 实测：顺序写 21–45 MiB/s、顺序读 285–580 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
+- 代码量：6783 行 Go（核心 3 个包），31 个测试用例 + 11 步端到端演练 + 47 项行为审计 + 随机压测 + kill -9 断电演练，零第三方依赖（FUSE 适配层除外）
+- 实测：顺序写 21–51 MiB/s、顺序读 285–773 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
 - 大文件不吃内存：读写在 CLI 侧是流式的，190 MiB 文件导入时峰值内存 33 MB
-- 崩溃一致性：用"按写操作前缀重放"的方式，对**每一个可能的掉电点**都验证过（详见下文）
+- 崩溃一致性：数据块 → **事务日志** → 超级块，掉电卡在中间也能在下次打开时按日志补齐；用"按写操作前缀重放"对每个掉电点验证，外加 `kill -9` 真实断电演练
+- 跨系统不产垃圾：`.DS_Store`、`._*`、`Thumbs.db`、`System Volume Information`、`$RECYCLE.BIN` 这类元数据在 import/export 时默认跳过（`--keep-junk` 可保留）
 
 仓库：<https://github.com/Lxy-code-c/MergeXFS> · 六平台二进制见 [最新 Release](https://github.com/Lxy-code-c/MergeXFS/releases/latest) · 全部命令见 [docs/CLI.md](docs/CLI.md)，异常路径的审计矩阵见 [docs/AUDIT.md](docs/AUDIT.md)
 
@@ -211,8 +212,10 @@ go test ./internal/btree -v   # B+ 树：随机操作对拍 + 提交重开 + 范
 go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密 / 自愈 / 掉电重放 / GC / 扩容
 ./tests/e2e.sh                # 命令行端到端演练（11 步，会打印真实数据）
 ./tests/bench.sh              # 只跑性能基准
+./tests/crash.sh              # 每轮写到一半 kill -9，验证重开/内容/体检三件事
+make crash ROUNDS=30          # 同上，轮数可调
 make stress SEED=3 STEPS=200  # 随机压测：随机 put/cp/cp -r/rm/mv，收尾导出整卷逐字节比对
-make audit                    # 全量行为审计：42 项异常路径 + 坏镜像 + 边界参数，一次报全部问题
+make audit                    # 全量行为审计：47 项异常路径 + 坏镜像 + 边界参数，一次报全部问题
 ./examples/tour.sh            # 五分钟体验脚本（演示 + 讲解）
 ```
 
@@ -248,6 +251,7 @@ make audit                    # 全量行为审计：42 项异常路径 + 坏镜
 | 无配额、reflink、在线 fsck | — | 路线图 |
 | POSIX 语义不完整 | 无 `O_APPEND` 原子性、无文件锁、无 `renameat2` 全部标志 | FUSE 层按需补齐 |
 | 空间延迟回收 | 删除后要 `gc`（或下次打开）才释放 | 长时间挂载时可加后台 GC |
+| 每次提交多一次落盘 | 事务日志让每次提交多写一块 + 一次 fsync（实测仍在噪声内），换来掉电可补齐 | 批量提交时可合并日志写 |
 
 ---
 

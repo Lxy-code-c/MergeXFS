@@ -5,6 +5,7 @@ import (
 	"sort"
 
 	"mergexfs/internal/btree"
+	"mergexfs/internal/disk"
 )
 
 // FsckReport 是体检结果。
@@ -35,6 +36,15 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 	defer tx.Abort()
 
 	rep := &FsckReport{Gen: fs.sup.Gen, Depth: fs.tree.Depth()}
+	// 事务日志：有记录就必须能通过校验。坏日志不影响已有数据，但会让"掉电补齐"失效。
+	if _, jerr := fs.readJournal(); jerr != nil {
+		rep.Errors = append(rep.Errors, fmt.Sprintf("事务日志不可用（%v），掉电后无法靠日志补齐", jerr))
+		if repair {
+			if err := fs.dev.WriteRaw(Reserved, make([]byte, disk.BlockSize)); err == nil {
+				rep.Repaired++
+			}
+		}
+	}
 	inodes := map[uint64]bool{}
 	inodeObjs := map[uint64]*Inode{}
 	refs := map[uint64]int{}

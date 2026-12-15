@@ -31,6 +31,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs mkdir <镜像> <路径> [-p]
   mxfs rm   <镜像> <路径> [-r]
   mxfs cp   <镜像> <源> <目标> [-r]     # 复制（数据块共享，几乎不占空间）
+  mxfs journal <镜像>                     # 查看事务日志（掉电补齐用）
   mxfs mv   <镜像> <旧路径> <新路径>
   mxfs chmod <镜像> <路径> <八进制权限>
   mxfs link <镜像> <已存在路径> <新路径>
@@ -43,8 +44,8 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs gc   <镜像>
   mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
   mxfs grow <镜像> <新大小>
-  mxfs export <镜像> <本地目录> [-f]     # 导出为普通目录（默认要求目标为空，-f 合并覆盖）
-  mxfs import <镜像> <本地目录> <目标路径> # 把普通目录导入文件系统
+  mxfs export <镜像> <本地目录> [-f] [--keep-junk]  # 导出为普通目录（默认要求目标为空，-f 合并覆盖）
+  mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] # 把普通目录导入文件系统
   mxfs bench <镜像> [--size 64M]
   mxfs mount <镜像> <挂载点>              # 需要 -tags fuse 构建
   mxfs version                            # 打印版本
@@ -85,6 +86,8 @@ func main() {
 		err = withFS(args, cmdMkdir)
 	case "rm":
 		err = withFS(args, cmdRm)
+	case "journal":
+		err = withFS(args, func(f *fs.FS, _ []string) error { return cmdJournal(f) })
 	case "cp":
 		err = withFS(args, cmdCp)
 	case "mv":
@@ -293,6 +296,10 @@ func cmdInfo(f *fs.FS) error {
 	total, used, free := f.Statfs()
 	fmt.Printf("MergeXFS 卷信息\n")
 	fmt.Printf("  版本/代次 : v%d / gen %d\n", sup.Version, sup.Gen)
+	fmt.Printf("  崩溃防护  : 事务日志%s\n", map[bool]string{
+		true:  "（本次打开按日志补齐了一次未完成的提交）",
+		false: "（就绪）",
+	}[f.Replayed()])
 	fmt.Printf("  卷标      : %s\n", strings.TrimRight(string(sup.Label[:]), "\x00"))
 	fmt.Printf("  UUID      : %x\n", sup.UUID)
 	fmt.Printf("  容量      : %s，已用 %s（%.1f%%），可用 %s\n",
@@ -627,6 +634,30 @@ func cmdRm(f *fs.FS, args []string) error {
 	return f.Remove(rest[0])
 }
 
+func cmdJournal(f *fs.FS) error {
+	st, err := f.Journal()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("事务日志\n")
+	fmt.Printf("  位置      : 第 %d 块（4 KiB，超级块之外的一块）\n", st.Block)
+	if !st.Present {
+		fmt.Printf("  状态      : 空（没有待生效的提交）\n")
+		return nil
+	}
+	fmt.Printf("  记录代次  : gen %d\n", st.Gen)
+	fmt.Printf("  当前代次  : gen %d\n", f.Super().Gen)
+	switch {
+	case st.Gen == f.Super().Gen+1:
+		fmt.Printf("  状态      : 待生效 —— 下次打开会自动补齐这次提交\n")
+	case st.Gen <= f.Super().Gen:
+		fmt.Printf("  状态      : 陈旧（提交已完成），只是还没被覆盖\n")
+	default:
+		fmt.Printf("  状态      : 超前于超级块 %d 代，异常（建议 fsck）\n", st.Gen-f.Super().Gen)
+	}
+	return nil
+}
+
 func cmdCp(f *fs.FS, args []string) error {
 	recursive := false
 	var pos []string
@@ -872,19 +903,24 @@ func cmdGrow(args []string) error {
 }
 
 func cmdExport(f *fs.FS, args []string) error {
-	force := false
+	force, keepJunk := false, false
 	var rest []string
 	for _, a := range args {
-		if a == "-f" || a == "--force" {
+		switch a {
+		case "-f", "--force":
 			force = true
+			continue
+		case "--keep-junk":
+			keepJunk = true
 			continue
 		}
 		rest = append(rest, a)
 	}
 	if len(rest) < 1 {
-		return fmt.Errorf("用法: mxfs export <镜像> <本地目录> [-f]")
+		return fmt.Errorf("用法: mxfs export <镜像> <本地目录> [-f] [--keep-junk]")
 	}
 	dst := rest[0]
+	junk := 0
 	// 非空目录默认拒绝：导出会覆盖同名文件，别把用户自己的东西冲掉
 	if !force {
 		if ents, err := os.ReadDir(dst); err == nil && len(ents) > 0 {
@@ -905,6 +941,10 @@ func cmdExport(f *fs.FS, args []string) error {
 			// 直接 Join 会把内容写到目标目录之外，这里一律跳过并告警。
 			if !safeName(e.Name) {
 				fmt.Fprintf(os.Stderr, "警告: 跳过非法文件名 %q\n", e.Name)
+				continue
+			}
+			if !keepJunk && fs.IsJunkName(e.Name) {
+				junk++
 				continue
 			}
 			name := exportName(e.Name) // "a:b" 这类在 Windows 建不出来的名字按 %3A 转义
@@ -946,15 +986,27 @@ func cmdExport(f *fs.FS, args []string) error {
 		return err
 	}
 	fmt.Printf("已导出到 %s，耗时 %s\n", dst, time.Since(start).Round(time.Millisecond))
+	if junk > 0 {
+		fmt.Printf("已跳过 %d 个系统垃圾项（跨系统元数据），要保留加 --keep-junk\n", junk)
+	}
 	return nil
 }
 
 func cmdImport(f *fs.FS, args []string) error {
-	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs import <镜像> <本地目录> <目标路径>")
+	keepJunk := false
+	var rest []string
+	for _, a := range args {
+		if a == "--keep-junk" {
+			keepJunk = true
+			continue
+		}
+		rest = append(rest, a)
 	}
-	src, dst := args[0], args[1]
-	count, bytesTotal := 0, int64(0)
+	if len(rest) < 2 {
+		return fmt.Errorf("用法: mxfs import <镜像> <本地目录> <目标路径> [--keep-junk]")
+	}
+	src, dst := rest[0], rest[1]
+	count, bytesTotal, junk := 0, int64(0), 0
 	err := filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -962,6 +1014,15 @@ func cmdImport(f *fs.FS, args []string) error {
 		rel, _ := filepath.Rel(src, p)
 		if rel == "." {
 			return f.MkdirAll(dst, 0o755)
+		}
+		// 跨系统元数据（.DS_Store / Thumbs.db / System Volume Information…）默认不收，
+		// 否则换个系统挂上来就是一屏怪文件。
+		if !keepJunk && fs.IsJunkName(info.Name()) {
+			junk++
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		target := strings.TrimSuffix(dst, "/") + "/" + filepath.ToSlash(rel)
 		if info.IsDir() {
@@ -991,6 +1052,9 @@ func cmdImport(f *fs.FS, args []string) error {
 		return err
 	}
 	fmt.Printf("已导入 %d 个文件 (%s) 到 %s\n", count, humanBytes(bytesTotal), dst)
+	if junk > 0 {
+		fmt.Printf("已跳过 %d 个系统垃圾项（.DS_Store / Thumbs.db / System Volume Information 之类），要保留加 --keep-junk\n", junk)
+	}
 	return nil
 }
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 
@@ -27,6 +28,8 @@ type FS struct {
 	curAlloc []uint64
 
 	ro bool // 以只读方式打开：所有写事务直接拒绝
+	// journalReplayed 表示这次打开靠事务日志补齐了一次未完成的提交
+	journalReplayed bool
 
 	// 统计
 	Reads, Writes, DedupHits, CompressedBytes, RawBytes uint64
@@ -176,8 +179,19 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 	fs.sup = *sup
 	fs.ro = opt.ReadOnly
 	fs.used = newBitset(sup.TotalBlocks)
+	// 事务日志：上次提交只写完了日志、没来得及写超级块（掉电/被杀），
+	// 这里把日志里的超级块补上。块在写日志之前就已落盘，所以补齐是安全的。
+	if j, jerr := fs.readJournal(); jerr == nil && j != nil && j.Gen == fs.sup.Gen+1 {
+		fs.sup = *j
+		fs.journalReplayed = true
+		if !fs.ro {
+			if werr := fs.writeSuper(); werr == nil {
+				_ = fs.dev.Sync()
+			}
+		}
+	}
 	fs.tree = newTreeOn(fs)
-	tr, err := btree.Open(fs, sup.RootPtr)
+	tr, err := btree.Open(fs, fs.sup.RootPtr)
 	if err != nil {
 		// 加密卷解不开根节点，绝大多数情况是口令错，而不是数据坏。
 		if sup.Encrypted() {
@@ -272,10 +286,29 @@ func (tx *Txn) Commit() error {
 		fs.releaseAllocated()
 		return err
 	}
+	// 组装"下一代的超级块"，先写进事务日志并落盘。
+	// 顺序保证：数据块已落盘 → 日志写明去向 → 再改真正的超级块。
+	next := fs.sup
+	next.Gen++
+	next.RootPtr = root
+	next.TotalBlocks = fs.dev.NumBlocks()
+	if err := fs.writeJournal(&next); err != nil {
+		_ = fs.tree.SetRoot(fs.sup.RootPtr)
+		fs.releaseAllocated()
+		return err
+	}
+	if err := fs.dev.Sync(); err != nil {
+		_ = fs.tree.SetRoot(fs.sup.RootPtr)
+		fs.releaseAllocated()
+		return err
+	}
+	// 测试注入：MXFS_TEST_CRASH=journal 时在"日志写完、超级块未写"的一瞬间退出，
+	// 用来复现真正的掉电窗口（否则靠 kill 撞这个微秒级窗口几乎撞不到）。
+	if os.Getenv("MXFS_TEST_CRASH") == "journal" {
+		os.Exit(97)
+	}
 	fs.curAlloc = fs.curAlloc[:0]
-	fs.sup.Gen++
-	fs.sup.RootPtr = root
-	fs.sup.TotalBlocks = fs.dev.NumBlocks()
+	fs.sup = next
 	if err := fs.writeSuper(); err != nil {
 		return err
 	}
@@ -638,3 +671,6 @@ func (fs *FS) Statfs() (total, used, free uint64) {
 	used = fs.used.count()
 	return total, used, total - used
 }
+
+// Replayed 表示这次打开是否靠事务日志补齐过一次未完成的提交。
+func (fs *FS) Replayed() bool { return fs.journalReplayed }

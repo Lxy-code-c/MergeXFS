@@ -57,7 +57,7 @@ def case(group, name):
             fn()
             results.append((group, name, True, ""))
         except AssertionError as e:
-            results.append((group, name, False, str(e).splitlines()[0][:200]))
+            results.append((group, name, False, ((str(e) or repr(e)).splitlines() or [repr(e)])[0][:200]))
         except Exception as e:  # noqa: BLE001 审计脚本，任何异常都算失败
             results.append((group, name, False, f"{type(e).__name__}: {e}"))
         return fn
@@ -527,17 +527,101 @@ def _():
 
 @case("misc", "version 打印版本号，bench 小容量也能跑完")
 def _():
-    assert b"mxfs v" in mx("version").stdout
+    assert mx("version").stdout.decode().startswith("mxfs "), mx("version").stdout
     p = img("mb.mxfs", size="16M")
     q = mx("bench", p, "--size", "4M", timeout=300)
     assert q.returncode == 0
+
+
+# ---------------- 事务日志 ----------------
+@case("journal", "新卷日志为空；提交后日志与超级块一致；fsck 健康")
+def _():
+    p = img("j.mxfs")
+    assert "空" in mx("journal", p).stdout.decode()
+    mx("put", p, wf("j.bin", b"j"), "/j")
+    out = mx("journal", p).stdout.decode()
+    assert "记录代次" in out and "陈旧" in out, out
+    assert "健康" in mx("fsck", p).stdout.decode()
+
+
+@case("journal", "日志块被写坏：fsck 要点出来，--repair 能清掉，数据不受影响")
+def _():
+    p = img("j2.mxfs")
+    mx("put", p, wf("k.bin", b"payload"), "/k")
+    with open(p, "r+b") as f:
+        f.seek(2 * 4096 + 60)  # 第 2 块是日志块，60 落在内嵌超级块里，CRC 必然对不上
+        f.write(b"\xde\xad")
+    out = (mx("fsck", p).stdout + mx("fsck", p).stderr).decode(errors="replace")
+    assert "事务日志" in out, out[-300:]
+    mx("fsck", p, "--repair")
+    assert "健康" in mx("fsck", p).stdout.decode()
+    assert mx("cat", p, "/k").stdout == b"payload"
+
+
+@case("journal", "定点掉电（日志写完、超级块未写）：下次打开按日志补齐")
+def _():
+    p = img("j3.mxfs")
+    mx("put", p, wf("o.bin", b"old"), "/t")
+    import subprocess as sp
+    q = sp.run([BIN, "put", p, wf("n.bin", b"new-content"), "/t"],
+               capture_output=True, env={**os.environ, "MXFS_TEST_CRASH": "journal"})
+    assert q.returncode != 0, "注入的掉电没有生效"
+    info = mx("info", p).stdout.decode()
+    assert "按日志补齐" in info, info
+    assert mx("cat", p, "/t").stdout == b"new-content"
+    assert "健康" in mx("fsck", p).stdout.decode()
+
+
+# ---------------- 跨系统垃圾 ----------------
+def _junk_tree():
+    src = os.path.join(WORK, "junk-src")
+    os.makedirs(os.path.join(src, "sub"), exist_ok=True)
+    os.makedirs(os.path.join(src, "System Volume Information"), exist_ok=True)
+    for p, data in {
+        "photo.jpg": b"real",
+        ".DS_Store": b"junk",
+        "Thumbs.db": b"junk",
+        "._photo.jpg": b"junk",
+        "System Volume Information/tracking.log": b"junk",
+        "sub/a.txt": b"real2",
+        "sub/.DS_Store": b"junk",
+    }.items():
+        with open(os.path.join(src, p), "wb") as f:
+            f.write(data)
+    return src
+
+
+@case("junk", "import 默认跳过 .DS_Store / Thumbs.db / 卷信息，--keep-junk 才收")
+def _():
+    src = _junk_tree()
+    p = img("jk.mxfs")
+    out = mx("import", p, src, "/x").stdout.decode()
+    assert "跳过 5" in out, out
+    ls = mx("ls", p, "/x").stdout.decode()
+    assert "photo.jpg" in ls and ".DS_Store" not in ls and "System Volume Information" not in ls, ls
+    p2 = img("jk2.mxfs")
+    mx("import", p2, src, "/x", "--keep-junk")
+    assert ".DS_Store" in mx("ls", p2, "/x").stdout.decode()
+
+
+@case("junk", "export 默认也不把垃圾铺回来，--keep-junk 才导")
+def _():
+    p = img("jk3.mxfs")
+    mx("import", p, _junk_tree(), "/x", "--keep-junk")
+    out = os.path.join(WORK, "exp-junk")
+    mx("export", p, out)
+    files = os.listdir(os.path.join(out, "x"))
+    assert ".DS_Store" not in files and "Thumbs.db" not in files, files
+    out2 = os.path.join(WORK, "exp-junk2")
+    mx("export", p, out2, "--keep-junk")
+    assert ".DS_Store" in os.listdir(os.path.join(out2, "x"))
 
 
 GROUPS = set(sys.argv[1:])
 
 
 def main():
-    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc"]
+    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk"]
     fails = 0
     for g in order:
         rows = [r for r in results if r[0] == g]

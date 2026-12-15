@@ -1150,3 +1150,152 @@ func reopenRO(t *testing.T, dev disk.BlockIO) *FS {
 	}
 	return f
 }
+
+// TestJournalRollForward 模拟"日志写完、超级块没写成"的掉电：下次打开要按日志补齐。
+func TestJournalRollForward(t *testing.T) {
+	sealer := mustSealer()
+	mem := disk.NewMemDevice(4096, sealer)
+	log := &recDev{MemDevice: mem}
+	f, err := Format(log, FormatOptions{SizeBlocks: 4096, Compress: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile("/a", []byte("v1")); err != nil {
+		t.Fatal(err)
+	}
+	before := log.Snapshot()
+	genBefore := f.Super().Gen
+
+	log.writes = nil
+	if err := f.WriteFile("/a", []byte("v2-new-content")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(log.writes) == 0 {
+		t.Fatal("没有记录到写操作")
+	}
+
+	// 重放除"超级块写"以外的全部写操作：正是掉电卡在日志与超级块之间的状态
+	d := disk.NewMemDevice(4096, mustSealer())
+	d.Restore(before)
+	skipped := 0
+	for _, w := range log.writes {
+		if w.raw && (w.blk == SuperA || w.blk == SuperB) {
+			skipped++
+			continue
+		}
+		var err error
+		if w.raw {
+			err = d.WriteRaw(w.blk, w.data)
+		} else {
+			err = d.WriteBlock(w.blk, w.data)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if skipped == 0 {
+		t.Fatal("这次提交里没有超级块写，测试前提不成立")
+	}
+
+	f2, err := Open(d, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !f2.Replayed() {
+		t.Fatal("应当由日志补齐，但没标记")
+	}
+	if f2.Super().Gen != genBefore+1 {
+		t.Fatalf("代次应推进到 %d，实际 %d", genBefore+1, f2.Super().Gen)
+	}
+	got, err := f2.ReadAll("/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "v2-new-content" {
+		t.Fatalf("日志补齐后读到的还是旧内容: %q", got)
+	}
+	if rep, err := f2.Fsck(false); err != nil || !rep.OK() {
+		t.Fatalf("补齐后体检失败: %v %v", err, rep.Errors)
+	}
+	// 补齐应该已经落盘：再打开一次就不需要日志了
+	d2 := disk.NewMemDevice(4096, mustSealer())
+	d2.Restore(d.Snapshot())
+	f2.Close()
+	f3, err := Open(d2, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f3.Replayed() {
+		t.Fatal("补齐结果没有落盘，第二次打开还要再补一次")
+	}
+	if got, _ := f3.ReadAll("/a"); string(got) != "v2-new-content" {
+		t.Fatalf("落盘后的内容不对: %q", got)
+	}
+	f3.Close()
+}
+
+// TestJournalIgnoresTornAndStaleLog 日志块被写坏、或者内容比超级块还旧，都必须忽略。
+func TestJournalIgnoresTornAndStaleLog(t *testing.T) {
+	sealer := mustSealer()
+	mem := disk.NewMemDevice(1024, sealer)
+	f, err := Format(mem, FormatOptions{SizeBlocks: 1024})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile("/a", []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	img := mem.Snapshot()
+	f.Close()
+
+	// 1) 日志块写坏：CRC 不过，按"没有日志"处理，超级块说了算
+	d := disk.NewMemDevice(1024, sealer)
+	d.Restore(img)
+	buf := make([]byte, disk.BlockSize)
+	if err := d.ReadRaw(Reserved, buf); err != nil {
+		t.Fatal(err)
+	}
+	buf[200] ^= 0xFF
+	if err := d.WriteRaw(Reserved, buf); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := Open(d, OpenOptions{})
+	if err != nil {
+		t.Fatalf("坏日志不该导致打不开: %v", err)
+	}
+	if got, _ := f2.ReadAll("/a"); string(got) != "data" {
+		t.Fatalf("坏日志影响了读取: %q", got)
+	}
+	if rep, err := f2.Fsck(false); err != nil || !rep.OK() {
+		t.Fatalf("坏日志后体检失败: %v %v", err, rep.Errors)
+	}
+	f2.Close()
+
+	// 2) 陈旧日志（代次落后）：不该把文件系统拉回旧状态
+	d2 := disk.NewMemDevice(1024, sealer)
+	d2.Restore(img)
+	f3, err := Open(d2, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale := f3.Super()
+	stale.Gen -= 5 // 手工构造一条落后 5 代的日志
+	if err := f3.writeJournal(&stale); err != nil {
+		t.Fatal(err)
+	}
+	f3.Close()
+	f4, err := Open(d2, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f4.Close()
+	if f4.Replayed() {
+		t.Fatal("陈旧日志被当成待生效记录，会把文件系统拉回去")
+	}
+	if got, _ := f4.ReadAll("/a"); string(got) != "data" {
+		t.Fatalf("陈旧日志影响了内容: %q", got)
+	}
+}

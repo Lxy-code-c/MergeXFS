@@ -74,6 +74,7 @@ mxfs cp disk.mxfs /docs /docs-backup -r       # 整个目录树（含权限 / xa
 | 命令 | 说明 |
 |---|---|
 | `mxfs fsck <镜像>` | 全卷体检：树结构、分隔键、每条记录可解码、目录项指向的 inode 存在、链接数相符、数据块 CRC。输出一行结论 + 计数 |
+| `mxfs journal <镜像>` | 看事务日志：空 / 待生效 / 陈旧；掉电补齐就靠它 |
 | `mxfs fsck <镜像> --repair` | 修复能修的部分：删孤儿 inode、修 nlink、双副本时用另一份覆盖坏块 |
 | `mxfs gc <镜像>` | 回收不可达块并剪掉失效的去重索引；打印回收块数与前后占用 |
 | `mxfs grow <镜像> 128M` | 在线扩容（镜像文件必须已经这么大，否则报错并说明） |
@@ -93,8 +94,8 @@ mxfs cp disk.mxfs /docs /docs-backup -r       # 整个目录树（含权限 / xa
 
 | 命令 | 说明 |
 |---|---|
-| `mxfs export <镜像> <本地目录> [-f]` | 把整卷投影成普通目录树（文件、目录、符号链接、权限都还原）。**目标非空默认拒绝**，`-f` 才合并覆盖；Windows 建不出来的字符（`: * ? " < > \|`、控制字符）按 `%XX` 转义，不会丢文件 |
-| `mxfs import <镜像> <本地目录> <目标路径>` | 把普通目录导入卷内 |
+| `mxfs export <镜像> <本地目录> [-f] [--keep-junk]` | 把整卷投影成普通目录树（文件、目录、符号链接、权限都还原）。**目标非空默认拒绝**，`-f` 才合并覆盖；Windows 建不出来的字符按 `%XX` 转义；跨系统元数据（`.DS_Store` 等）默认跳过 |
+| `mxfs import <镜像> <本地目录> <目标路径> [--keep-junk]` | 把普通目录导入卷内。默认跳过跨系统元数据：`.DS_Store`、`._*`、`.Spotlight-V100`、`.Trashes`、`System Volume Information`、`$RECYCLE.BIN`、`Thumbs.db`、`desktop.ini`、`pagefile.sys` 等；要保留加 `--keep-junk` |
 | `mxfs mount <镜像> <挂载点>` | FUSE 挂载，需要 `-tags fuse` 构建；Linux 需 fuse3，macOS 需 macFUSE |
 
 ## 基准
