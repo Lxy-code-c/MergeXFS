@@ -127,7 +127,29 @@ OUT=$("$MXFS" stat disk.mxfs /docs2/soft.txt); [[ $OUT == *符号链接* ]] || f
 "$MXFS" cp disk.mxfs /docs/rand.bin /docs/copy.bin >/dev/null 2>&1 && fail "复制到已存在目标竟然成功"
 pass "300 KB 复制只增 $((after - before)) KiB（块共享），内容一致，目标已存在被拒"
 
-echo "[11] 性能抽样"
+echo "[11] 截断（精确字节 / 稀疏扩张 / 不留旧数据）"
+printf 'SECRET-PAYLOAD' > tiny.bin
+"$MXFS" put disk.mxfs tiny.bin /tiny >/dev/null
+"$MXFS" truncate disk.mxfs /tiny 6 >/dev/null
+"$MXFS" get disk.mxfs /tiny tiny.out >/dev/null
+[ "$(cat tiny.out)" = "SECRET" ] || fail "截断到 6 字节后内容不对"
+before=$(used_kib disk.mxfs)
+"$MXFS" truncate disk.mxfs /tiny 1M >/dev/null
+"$MXFS" stat disk.mxfs /tiny | grep -q 1048576 || fail "扩展后大小不是 1 MiB"
+after=$(used_kib disk.mxfs)
+[ $((after - before)) -le 8 ] || fail "稀疏扩展多占了 $((after - before)) KiB"
+"$MXFS" truncate disk.mxfs /tiny 1000000 >/dev/null
+"$MXFS" get disk.mxfs /tiny tiny2.out >/dev/null
+cat > check_tail.py <<'PYCHK'
+data = open("tiny2.out", "rb").read()
+assert data[:6] == b"SECRET", "前缀被改坏"
+assert data[6:] == b"\0" * (len(data) - 6), "截断前的旧内容又露出来了"
+print("    尾部已清零")
+PYCHK
+python3 check_tail.py
+pass "精确截断、稀疏扩张不占块、旧数据不残留"
+
+echo "[12] 性能抽样"
 "$MXFS" mkfs perf.mxfs --size 256M >/dev/null
 "$MXFS" bench perf.mxfs --size 32M | sed 's/^/    /'
 pass "基准跑通"

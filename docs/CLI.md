@@ -57,8 +57,9 @@ mxfs mkfs vault.mxfs --size 4G --pass '正确马电池订书钉'
 | `mxfs mv <镜像> <旧> <新>` | 重命名/移动；目标是文件就覆盖，**目标是目录一律拒绝**（要放进去写 `/目录/名字`，免得歧义） |
 | `mxfs chmod <镜像> <路径> 640` | 改权限（八进制） |
 | `mxfs link <镜像> <已存在> <新路径>` | 硬链接（目录不行） |
-| `mxfs symlink <镜像> <目标> <链接路径>` | 符号链接（可以悬空） |
-| `mxfs xattr-set / xattr-get` | 扩展属性 |
+| `mxfs symlink <镜像> <目标> <链接路径>` | 符号链接（可以悬空）；目标最长 4000 字节，超了直接报错而不是含糊的"键值过大" |
+| `mxfs truncate <镜像> <路径> <新大小>` | 截断/扩展，**按字节精确**（不按块取整）；扩展出来的是稀疏空洞，不占数据块；截短时半块的尾巴会清零，不会把旧内容留到下次伸长 |
+| `mxfs xattr-set / xattr-get` | 扩展属性；属性内联在 inode 记录里，所有属性合计约 3 KiB 上限，超了会点名是哪个属性、合计多少 |
 
 ### 复制为什么这么快
 
@@ -94,7 +95,7 @@ mxfs cp disk.mxfs /docs /docs-backup -r       # 整个目录树（含权限 / xa
 
 | 命令 | 说明 |
 |---|---|
-| `mxfs export <镜像> <本地目录> [-f] [--keep-junk]` | 把整卷投影成普通目录树（文件、目录、符号链接、权限都还原）。**目标非空默认拒绝**，`-f` 才合并覆盖；Windows 建不出来的字符按 `%XX` 转义；跨系统元数据（`.DS_Store` 等）默认跳过 |
+| `mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable]` | 把整卷投影成普通目录树（文件、目录、符号链接、权限都还原）。**目标非空默认拒绝**，`-f` 才合并覆盖；Windows 建不出来的字符按 `%XX` 转义；跨系统元数据（`.DS_Store` 等）默认跳过；导到 Windows/macOS 时自动避让大小写冲突（`~2` 后缀）、设备名（`CON` → `_CON`）、结尾点/空格。在 Linux 上可用 `--portable` 强制这套规则，提前整理好要拷去 Windows 的目录 |
 | `mxfs import <镜像> <本地目录> <目标路径> [--keep-junk]` | 把普通目录导入卷内。默认跳过跨系统元数据：`.DS_Store`、`._*`、`.Spotlight-V100`、`.Trashes`、`System Volume Information`、`$RECYCLE.BIN`、`Thumbs.db`、`desktop.ini`、`pagefile.sys` 等；要保留加 `--keep-junk` |
 | `mxfs mount <镜像> <挂载点>` | FUSE 挂载，需要 `-tags fuse` 构建；Linux 需 fuse3，macOS 需 macFUSE |
 

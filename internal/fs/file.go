@@ -357,6 +357,23 @@ func (tx *Txn) Truncate(in *Inode, size int64) error {
 				return err
 			}
 		}
+		// 半块的尾巴必须清零：否则"截短再伸长"会把截断前的旧内容重新露出来，
+		// 这既是数据泄露（旧东西本该消失），也不符合 truncate 的语义。
+		if rem := uint64(size) % ChunkSize; rem != 0 {
+			last := uint64(size) / ChunkSize
+			cur, ok, err := tx.readChunk(in.Ino, last)
+			if err != nil {
+				return err
+			}
+			if ok {
+				for i := rem; i < ChunkSize; i++ {
+					cur[i] = 0
+				}
+				if err := tx.writeChunk(in.Ino, last, cur); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	in.Size = uint64(size)
 	in.Mtime = now()

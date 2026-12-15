@@ -37,6 +37,25 @@ type Inode struct {
 
 const inodeFixed = 72
 
+// 单条 B+ 树叶子记录的上限 = 负载 4048 - 节点头 8 - 叶子项开销 19。
+// inode 记录（含所有内联扩展属性）必须整条塞进一个叶子项，超过就会被树拒绝。
+const maxRecordValue = 4048 - 8 - 19
+
+// MaxSymlinkTarget 是符号链接目标的最大字节数。
+// 比 Linux PATH_MAX(4096) 略小，因为目标串同样要装进一条树记录。
+const MaxSymlinkTarget = 4000
+
+// shellFmtSize 只给错误文案用，避免把人类可读格式塞进核心逻辑。
+func fmtSize(n int) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d 字节", n)
+	}
+	if n < 1024*1024 {
+		return fmt.Sprintf("%.1f KiB", float64(n)/1024)
+	}
+	return fmt.Sprintf("%.1f MiB", float64(n)/(1024*1024))
+}
+
 func (i *Inode) Type() uint8 {
 	switch i.Mode & 0o170000 {
 	case 0o040000:

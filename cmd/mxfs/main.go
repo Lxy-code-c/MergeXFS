@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -36,6 +37,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs chmod <镜像> <路径> <八进制权限>
   mxfs link <镜像> <已存在路径> <新路径>
   mxfs symlink <镜像> <目标> <链接路径>
+  mxfs truncate <镜像> <路径> <新大小>   # 截断/扩展（扩展部分是稀疏空洞）
   mxfs xattr-set <镜像> <路径> <属性名> <值>
   mxfs xattr-get <镜像> <路径> <属性名>
   mxfs extents <镜像> <路径>            # 打印数据块映射（诊断用）
@@ -44,7 +46,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs gc   <镜像>
   mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
   mxfs grow <镜像> <新大小>
-  mxfs export <镜像> <本地目录> [-f] [--keep-junk]  # 导出为普通目录（默认要求目标为空，-f 合并覆盖）
+  mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable]  # 导出为普通目录（默认要求目标为空，-f 合并覆盖）
   mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] # 把普通目录导入文件系统
   mxfs bench <镜像> [--size 64M]
   mxfs mount <镜像> <挂载点>              # 需要 -tags fuse 构建
@@ -96,6 +98,8 @@ func main() {
 		err = withFS(args, cmdChmod)
 	case "link":
 		err = withFS(args, cmdLink)
+	case "truncate":
+		err = withFS(args, cmdTruncate)
 	case "symlink":
 		err = withFS(args, cmdSymlink)
 	case "xattr-set":
@@ -131,6 +135,32 @@ func main() {
 		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// parseByteSize 和 parseSize 的区别是"不按块向上取整"：
+// 文件截断要的是精确字节数，2 字节就是 2 字节，不能悄悄变成 4 KiB。
+func parseByteSize(s string) (int64, error) {
+	s = strings.TrimSpace(strings.ToUpper(s))
+	mult := int64(1)
+	switch {
+	case strings.HasSuffix(s, "KB"), strings.HasSuffix(s, "K"):
+		mult = 1 << 10
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "K")
+	case strings.HasSuffix(s, "MB"), strings.HasSuffix(s, "M"):
+		mult = 1 << 20
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "M")
+	case strings.HasSuffix(s, "GB"), strings.HasSuffix(s, "G"):
+		mult = 1 << 30
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "G")
+	case strings.HasSuffix(s, "TB"), strings.HasSuffix(s, "T"):
+		mult = 1 << 40
+		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "T")
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("无法解析大小 %q", s)
+	}
+	return int64(v * float64(mult)), nil
 }
 
 func parseSize(s string) (int64, error) {
@@ -686,6 +716,33 @@ func cmdMv(f *fs.FS, args []string) error {
 	return f.Rename(args[0], args[1])
 }
 
+func cmdTruncate(f *fs.FS, args []string) error {
+	if len(args) < 2 {
+		return fmt.Errorf("用法: mxfs truncate <镜像> <路径> <新大小>")
+	}
+	size, err := parseByteSize(args[1])
+	if err != nil {
+		return fmt.Errorf("大小格式不对（例如 2 / 3K / 1M）: %v", err)
+	}
+	in, err := f.Stat(args[0])
+	if err != nil {
+		return err
+	}
+	if in.IsDir() {
+		return fmt.Errorf("%w: 目录不能截断", fs.ErrIsDir)
+	}
+	old := int64(in.Size)
+	if err := f.TruncatePath(args[0], size); err != nil {
+		return err
+	}
+	if size > old {
+		fmt.Printf("已扩展到 %s（新增部分是稀疏空洞，不占数据块）\n", humanBytes(size))
+	} else {
+		fmt.Printf("已截断到 %s（原 %s）\n", humanBytes(size), humanBytes(old))
+	}
+	return nil
+}
+
 func cmdChmod(f *fs.FS, args []string) error {
 	if len(args) < 2 {
 		return fmt.Errorf("用法: mxfs chmod <镜像> <路径> <八进制>")
@@ -723,6 +780,9 @@ func cmdXattrGet(f *fs.FS, args []string) error {
 		return fmt.Errorf("用法: mxfs xattr-get <镜像> <路径> <名>")
 	}
 	v, err := f.GetXattr(args[0], args[1])
+	if errors.Is(err, fs.ErrNotFound) {
+		return fmt.Errorf("扩展属性不存在: %s（该文件没有这个属性）", args[1])
+	}
 	if err != nil {
 		return err
 	}
@@ -885,6 +945,10 @@ func cmdGrow(args []string) error {
 	if err != nil {
 		return err
 	}
+	if nblk <= dev.NumBlocks() {
+		return fmt.Errorf("目标大小 %s 不大于当前 %s（grow 只能变大）",
+			humanBytes(int64(nblk)*disk.BlockSize), humanBytes(int64(dev.NumBlocks())*disk.BlockSize))
+	}
 	if nblk > dev.NumBlocks() {
 		if err := dev.Grow(nblk); err != nil {
 			return err
@@ -903,7 +967,7 @@ func cmdGrow(args []string) error {
 }
 
 func cmdExport(f *fs.FS, args []string) error {
-	force, keepJunk := false, false
+	force, keepJunk, portable := false, false, false
 	var rest []string
 	for _, a := range args {
 		switch a {
@@ -913,9 +977,17 @@ func cmdExport(f *fs.FS, args []string) error {
 		case "--keep-junk":
 			keepJunk = true
 			continue
+		case "--portable":
+			portable = true
+			continue
 		}
 		rest = append(rest, a)
 	}
+	// 导到 Windows/macOS 时，名字必须按大小写不敏感 + 设备名规则避让；
+	// 在 Linux 上默认不折腾（那儿的名字本来就合法），但允许 --portable 强制，
+	// 方便在 Linux 上事先整理好要拷去 Windows 的目录。
+	portability := portable || defaultCaseInsensitive()
+	caseInsensitive := portable || defaultCaseInsensitive()
 	if len(rest) < 1 {
 		return fmt.Errorf("用法: mxfs export <镜像> <本地目录> [-f] [--keep-junk]")
 	}
@@ -927,6 +999,7 @@ func cmdExport(f *fs.FS, args []string) error {
 			return fmt.Errorf("目标目录非空（%d 项），加 -f 才会合并覆盖: %s", len(ents), dst)
 		}
 	}
+	renamed, reserved := 0, 0
 	var walk func(path, local string) error
 	walk = func(path, local string) error {
 		if err := os.MkdirAll(local, 0o755); err != nil {
@@ -936,6 +1009,9 @@ func cmdExport(f *fs.FS, args []string) error {
 		if err != nil {
 			return err
 		}
+		// 同一个目录里名字大小写不同（README / readme），在 Windows、macOS 上会互相覆盖，
+		// 这里按出现顺序加 ~2 后缀，绝不静默丢文件。
+		taken := map[string]bool{}
 		for _, e := range ents {
 			// 防御性检查：镜像可能是第三方构造的，若塞入 ".." 或含路径分隔符的名字，
 			// 直接 Join 会把内容写到目标目录之外，这里一律跳过并告警。
@@ -947,7 +1023,20 @@ func cmdExport(f *fs.FS, args []string) error {
 				junk++
 				continue
 			}
-			name := exportName(e.Name) // "a:b" 这类在 Windows 建不出来的名字按 %3A 转义
+			name := portableName(e.Name, portability) // "a:b" → %3A，CON → _CON，结尾点/空格 → %2E/%20
+			if portability && name != exportName(e.Name) {
+				reserved++
+			}
+			raw := name
+			if caseInsensitive {
+				// 只有目标系统大小写不敏感时才需要避让；Linux 上 a.txt 与 A.TXT 本来就能共存
+				raw = uniqueName(name, taken)
+			}
+			if raw != name {
+				fmt.Fprintf(os.Stderr, "警告: %q 与同目录另一个名字在大小写不敏感的系统上会撞车，导出为 %q\n", e.Name, raw)
+				name = raw
+				renamed++
+			}
 			fp := strings.TrimSuffix(path, "/") + "/" + e.Name
 			lp := filepath.Join(local, name)
 			in, err := f.Stat(fp)
@@ -989,6 +1078,12 @@ func cmdExport(f *fs.FS, args []string) error {
 	if junk > 0 {
 		fmt.Printf("已跳过 %d 个系统垃圾项（跨系统元数据），要保留加 --keep-junk\n", junk)
 	}
+	if reserved > 0 {
+		fmt.Printf("已自动改名 %d 个项目（Windows 设备名 / 结尾点或空格），否则目标系统会拒绝或改写它们\n", reserved)
+	}
+	if renamed > 0 {
+		fmt.Printf("已避让 %d 个大小写冲突的名字（加 ~2 后缀），文件名保持不变的那份优先\n", renamed)
+	}
 	return nil
 }
 
@@ -1007,11 +1102,13 @@ func cmdImport(f *fs.FS, args []string) error {
 	}
 	src, dst := rest[0], rest[1]
 	count, bytesTotal, junk := 0, int64(0), 0
+	cur := ""
 	err := filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
 			return err
 		}
 		rel, _ := filepath.Rel(src, p)
+		cur = rel
 		if rel == "." {
 			return f.MkdirAll(dst, 0o755)
 		}
@@ -1049,6 +1146,11 @@ func cmdImport(f *fs.FS, args []string) error {
 		return nil
 	})
 	if err != nil {
+		// 每个文件一个事务：失败前已导入的文件是完整提交的，不会写坏，
+		// 所以这里必须说清楚"停在哪一步、之前导了多少"，用户才好补。
+		if cur != "" && cur != "." {
+			return fmt.Errorf("导入 %s 失败: %w（此前已成功导入 %d 个文件）", cur, err, count)
+		}
 		return err
 	}
 	fmt.Printf("已导入 %d 个文件 (%s) 到 %s\n", count, humanBytes(bytesTotal), dst)

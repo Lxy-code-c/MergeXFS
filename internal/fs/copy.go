@@ -2,6 +2,7 @@ package fs
 
 import (
 	"fmt"
+	"path"
 	"strings"
 
 	"mergexfs/internal/btree"
@@ -40,6 +41,12 @@ func (fs *FS) Copy(src, dst string, recursive bool) error {
 		if dp == sp || strings.HasPrefix(dp, sp+"/") {
 			return fmt.Errorf("%w: 不能把目录复制到它自己的子目录里", ErrInvalid)
 		}
+	}
+	// 目标是目录时给出可操作的提示：cp 的语义是"复制成这个名字"，
+	// 用户多半是想"放进这个目录"，直接报"已存在"会让人一头雾水。
+	if din, err := tx.resolve(dst); err == nil && din.IsDir() {
+		hint := strings.TrimSuffix(cleanSlashPath(dst), "/") + "/" + path.Base(cleanSlashPath(src))
+		return fmt.Errorf("%w: %s 是目录；要放进去请写成 %s", ErrExists, dst, hint)
 	}
 	if err := tx.copyTo(in, dst, recursive); err != nil {
 		return err

@@ -312,6 +312,12 @@ func (fs *FS) Link(oldPath, newPath string) error {
 
 // Symlink 创建符号链接。
 func (fs *FS) Symlink(target, linkPath string) error {
+	if target == "" {
+		return fmt.Errorf("%w: 符号链接目标不能为空", ErrInvalid)
+	}
+	if len(target) > MaxSymlinkTarget {
+		return fmt.Errorf("符号链接目标过长: %d 字节，上限 %d 字节", len(target), MaxSymlinkTarget)
+	}
 	tx := fs.Begin()
 	defer func() {
 		if !tx.done {
@@ -372,6 +378,15 @@ func (fs *FS) Utimens(path string, atime, mtime int64) error {
 }
 
 func (fs *FS) updateInode(path string, fn func(*Inode)) error {
+	return fs.updateInodeE(path, func(in *Inode) error {
+		fn(in)
+		return nil
+	})
+}
+
+// updateInodeE 与 updateInode 相同，但允许修改函数返回错误，
+// 这样参数校验不通过时整个事务直接回滚，不会写坏已有元数据。
+func (fs *FS) updateInodeE(path string, fn func(*Inode) error) error {
 	tx := fs.Begin()
 	defer func() {
 		if !tx.done {
@@ -382,7 +397,9 @@ func (fs *FS) updateInode(path string, fn func(*Inode)) error {
 	if err != nil {
 		return err
 	}
-	fn(in)
+	if err := fn(in); err != nil {
+		return err
+	}
 	if err := tx.putInode(in); err != nil {
 		return err
 	}
@@ -391,17 +408,40 @@ func (fs *FS) updateInode(path string, fn func(*Inode)) error {
 
 // SetXattr / GetXattr / ListXattr / RemoveXattr
 func (fs *FS) SetXattr(path, name string, value []byte) error {
-	if name == "" {
-		return ErrInvalid
+	if name == "" || len(name) > MaxNameLen {
+		return fmt.Errorf("%w: 扩展属性名长度 1–%d 字节", ErrInvalid, MaxNameLen)
 	}
-	return fs.updateInode(path, func(in *Inode) {
-		for i := range in.Xattrs {
-			if in.Xattrs[i].Name == name {
-				in.Xattrs[i].Value = append([]byte(nil), value...)
-				return
+	return fs.updateInodeE(path, func(in *Inode) error {
+		// 先按"改完之后的样子"编码一遍再决定是否落盘。
+		// 直接改内存再依赖树报错的话，错误信息只会是"键值过大"，用户不知道是哪个属性、
+		// 也不知道该删掉谁；而且改坏后的 inode 只能靠回滚兜住。
+		probe := *in
+		probe.Xattrs = make([]Xattr, len(in.Xattrs))
+		copy(probe.Xattrs, in.Xattrs)
+		found := false
+		for i := range probe.Xattrs {
+			if probe.Xattrs[i].Name == name {
+				probe.Xattrs[i].Value = value
+				found = true
+				break
 			}
 		}
-		in.Xattrs = append(in.Xattrs, Xattr{Name: name, Value: append([]byte(nil), value...)})
+		if !found {
+			probe.Xattrs = append(probe.Xattrs, Xattr{Name: name, Value: value})
+		}
+		rec := probe.encode()
+		if len(rec) > maxRecordValue {
+			total := 0
+			for _, x := range probe.Xattrs {
+				total += len(x.Value)
+			}
+			return fmt.Errorf(
+				"扩展属性过大: %s 设成 %s 后，该文件扩展属性合计 %s，inode 记录 %s 超过上限 %s；"+
+					"大属性请改用文件存放（当前版本扩展属性全部内联在 inode 里）",
+				name, fmtSize(len(value)), fmtSize(total), fmtSize(len(rec)), fmtSize(maxRecordValue))
+		}
+		in.Xattrs = probe.Xattrs
+		return nil
 	})
 }
 

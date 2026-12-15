@@ -205,6 +205,22 @@ def _():
     assert b"a" in mx("ls", p, "/d").stdout
 
 
+@case("write", "truncate 精确到字节，且截短再伸长不残留旧内容")
+def _():
+    p = img("tr.mxfs")
+    secret = b"SECRET-PAYLOAD-" * 400  # 6000 字节
+    mx("put", p, wf("sec.bin", secret), "/s")
+    mx("truncate", p, "/s", "7")
+    assert "大小      : 7 " in mx("stat", p, "/s").stdout.decode()
+    mx("truncate", p, "/s", str(len(secret)))
+    out = os.path.join(WORK, "sec.out")
+    mx("get", p, "/s", out)
+    with open(out, "rb") as f:
+        got = f.read()
+    assert got[:7] == secret[:7], "保留的前缀被改了"
+    assert got[7:] == b"\0" * (len(secret) - 7), "截断前的旧内容又露出来了（数据残留）"
+
+
 # ---------------- 目录与删除 ----------------
 @case("dir", "mkdir 已存在要报错，-p 则幂等")
 def _():
@@ -302,6 +318,29 @@ def _():
     mx("symlink", p, "/nothing", "/dangling")
     assert "符号链接" in mx("stat", p, "/dangling").stdout.decode()
     mx("cat", p, "/dangling", ok=False)
+
+
+@case("meta", "扩展属性过大要报清是哪个、原有属性不能丢")
+def _():
+    p = img("xb.mxfs")
+    mx("put", p, wf("xb.bin", b"x"), "/x")
+    mx("xattr-set", p, "/x", "user.big", "a" * 3000)
+    q = mx("xattr-set", p, "/x", "user.more", "b" * 2200, ok=False)
+    assert err_has(q, "扩展属性过大") and err_has(q, "user.more"), q.stderr.decode()
+    assert b"a" * 3000 in mx("xattr-get", p, "/x", "user.big").stdout, "失败的写入把原有属性冲掉了"
+    q = mx("xattr-get", p, "/x", "user.none", ok=False)
+    assert err_has(q, "扩展属性不存在"), q.stderr.decode()
+    mx("fsck", p)
+
+
+@case("meta", "符号链接目标超限要给出明确上限而不是含糊的键值过大")
+def _():
+    p = img("sl.mxfs")
+    mx("symlink", p, "d" * 4000, "/ok")
+    q = mx("symlink", p, "d" * 4001, "/bad", ok=False)
+    assert err_has(q, "符号链接目标过长") and err_has(q, "4000"), q.stderr.decode()
+    q = mx("symlink", p, "", "/empty", ok=False)
+    assert q.returncode != 0
 
 
 @case("meta", "xattr 覆盖写、读不存在的属性报错")
@@ -416,6 +455,43 @@ def _():
 
 
 # ---------------- 只读与口令 ----------------
+@case("export", "大小写敏感的目标上不误伤：a.txt 与 A.TXT 都保留原名")
+def _():
+    import platform
+    if platform.system() in ("Windows", "Darwin"):
+        return  # 这两个系统本来就该避让
+    p = img("cs.mxfs")
+    mx("put", p, wf("cs1.bin", b"lower"), "/a.txt")
+    mx("cp", p, "/a.txt", "/A.TXT")
+    out = os.path.join(WORK, "csout")
+    os.makedirs(out, exist_ok=True)
+    mx("export", p, out)
+    assert sorted(os.listdir(out)) == ["A.TXT", "a.txt"], os.listdir(out)
+
+
+@case("export", "--portable 改掉 Windows 不认的名字，大小写冲突自动避让")
+def _():
+    p = img("pe.mxfs")
+    mx("put", p, wf("pe1.bin", b"1"), "/CON")
+    mx("put", p, wf("pe2.bin", b"2"), "/trail.")
+    mx("put", p, wf("pe3.bin", b"3"), "/a.txt")
+    mx("cp", p, "/a.txt", "/A.TXT")
+    out = os.path.join(WORK, "portout")
+    os.makedirs(out, exist_ok=True)
+    mx("export", p, out, "--portable")
+    names = sorted(os.listdir(out))
+    assert "_CON" in names, f"Windows 设备名没被改名: {names}"
+    assert "trail%2E" in names, f"结尾点没被转义: {names}"
+    same = [n for n in names if n.lower().startswith("a")]
+    assert len(same) == 2 and len({n.lower() for n in same}) == 2, f"大小写冲突没有避让: {names}"
+    # 两份内容都要在，一份都不能被覆盖掉
+    blobs = set()
+    for n in same:
+        with open(os.path.join(out, n), "rb") as f:
+            blobs.add(f.read())
+    assert blobs == {b"3"}, blobs
+
+
 @case("ro", "只读卷读得到、写不了")
 def _():
     p = img("ro.mxfs")
@@ -523,6 +599,21 @@ def _():
     with open(out, "rb") as f:
         assert f.read() == data
     assert "24" in mx("df", p).stdout.decode()
+
+
+@case("misc", "导入中途空间不足：说清停在哪个文件、之前导了几个")
+def _():
+    p = img("im.mxfs", size="4M")
+    src = os.path.join(WORK, "imsrc")
+    os.makedirs(src, exist_ok=True)
+    with open(os.path.join(src, "a.txt"), "wb") as f:
+        f.write(b"a" * 10)
+    with open(os.path.join(src, "zbig.bin"), "wb") as f:
+        f.write(os.urandom(8 << 20))  # 随机数据压不动，才真的会撑爆 4M 卷
+    q = mx("import", p, src, "/imp", ok=False)
+    assert err_has(q, "zbig.bin") and err_has(q, "已成功导入"), q.stderr.decode()
+    assert b"a.txt" in mx("ls", p, "/imp").stdout, "失败前已导入的文件应当完整保留"
+    mx("fsck", p)
 
 
 @case("misc", "version 打印版本号，bench 小容量也能跑完")
