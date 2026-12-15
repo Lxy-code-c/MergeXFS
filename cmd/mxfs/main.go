@@ -1024,7 +1024,7 @@ func cmdExport(f *fs.FS, args []string) error {
 			return fmt.Errorf("目标目录非空（%d 项），加 -f 才会合并覆盖: %s", len(ents), dst)
 		}
 	}
-	renamed, reserved := 0, 0
+	renamed, reserved, xattrItems := 0, 0, 0
 	var walk func(path, local string) error
 	walk = func(path, local string) error {
 		if err := os.MkdirAll(local, 0o755); err != nil {
@@ -1068,6 +1068,9 @@ func cmdExport(f *fs.FS, args []string) error {
 			if err != nil {
 				return err
 			}
+			if len(in.Xattrs) > 0 {
+				xattrItems++
+			}
 			switch e.Type {
 			case fs.TypeDir:
 				if err := walk(fp, lp); err != nil {
@@ -1108,6 +1111,9 @@ func cmdExport(f *fs.FS, args []string) error {
 	}
 	if renamed > 0 {
 		fmt.Printf("已避让 %d 个大小写冲突的名字（加 ~2 后缀），文件名保持不变的那份优先\n", renamed)
+	}
+	if xattrItems > 0 {
+		fmt.Printf("注意: %d 个文件带扩展属性，导出为普通目录不会带上它们（属性只存在镜像里，用 xattr-get 单独取）\n", xattrItems)
 	}
 	return nil
 }

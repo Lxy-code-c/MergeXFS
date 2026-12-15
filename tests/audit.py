@@ -360,6 +360,18 @@ def _():
     mx("fsck", p)
 
 
+@case("meta", "导出带扩展属性的文件时，要明说属性不会跟着走")
+def _():
+    p = img("xa.mxfs")
+    mx("put", p, wf("xa.bin", b"data"), "/x")
+    mx("xattr-set", p, "/x", "user.k", "v")
+    out = os.path.join(WORK, "xadir")
+    q = mx("export", p, out)
+    text = q.stdout.decode() + q.stderr.decode()
+    assert "扩展属性" in text, text
+    assert open(os.path.join(out, "x"), "rb").read() == b"data"
+
+
 @case("meta", "符号链接目标超限要给出明确上限而不是含糊的键值过大")
 def _():
     p = img("sl.mxfs")
