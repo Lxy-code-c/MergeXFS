@@ -72,6 +72,11 @@ func (fs *FS) Mkdir(path string, mode uint32) error {
 		return err
 	}
 	if _, err := tx.lookup(pin.Ino, name); err == nil {
+		if fs.casefold() {
+			if stored, ok := tx.storedName(pin.Ino, name); ok && stored != name {
+				return fmt.Errorf("%w: 本卷不区分大小写，已有 %q", ErrExists, stored)
+			}
+		}
 		return ErrExists
 	}
 	in, err := tx.newInode(0o040000|mode, 0, 0)
@@ -105,7 +110,12 @@ func (fs *FS) Create(path string, mode uint32) error {
 		if in.IsDir() {
 			return ErrIsDir
 		}
-		return tx.Truncate(in, 0)
+		// 以前这里直接 return Truncate(...)：事务没提交，defer 里 Abort 把截断丢掉了，
+		// 于是 Create 一个已存在的文件静默什么都不做（O_CREAT|O_TRUNC 语义没实现）。
+		if err := tx.Truncate(in, 0); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	if err != ErrNotFound {
 		return err
@@ -300,6 +310,11 @@ func (fs *FS) Link(oldPath, newPath string) error {
 		return err
 	}
 	if _, err := tx.lookup(pin.Ino, name); err == nil {
+		if fs.casefold() {
+			if stored, ok := tx.storedName(pin.Ino, name); ok && stored != name {
+				return fmt.Errorf("%w: 本卷不区分大小写，已有 %q", ErrExists, stored)
+			}
+		}
 		return ErrExists
 	}
 	if err := tx.addDirent(pin.Ino, DirEntry{Name: name, Ino: in.Ino, Type: in.Type()}); err != nil {
@@ -332,6 +347,11 @@ func (fs *FS) Symlink(target, linkPath string) error {
 		return err
 	}
 	if _, err := tx.lookup(pin.Ino, name); err == nil {
+		if fs.casefold() {
+			if stored, ok := tx.storedName(pin.Ino, name); ok && stored != name {
+				return fmt.Errorf("%w: 本卷不区分大小写，已有 %q", ErrExists, stored)
+			}
+		}
 		return ErrExists
 	}
 	in, err := tx.newInode(0o120000|0o777, 0, 0)

@@ -32,6 +32,8 @@ var junkExact = map[string]bool{
 	".com.apple.timemachine.donotpresent": true,
 	// Linux（挂载过的 U 盘）
 	".trash": true,
+	// 本工具自己的目录元数据（export --xattrs/--times 生成，import 单独处理）
+	".mxfs-meta.json": true,
 }
 
 var junkPrefixes = []string{

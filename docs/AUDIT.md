@@ -12,7 +12,7 @@
 | `tests/crash.sh` | 真实 kill -9：重开后内容只能是旧的或完整的新内容，fsck 必须健康 |
 | `go test ./...` | 引擎内部不变量（B+ 树对拍、CoW、GC、掉电重放……） |
 
-## 56 项检查覆盖什么
+## 58 项检查覆盖什么
 
 | 组 | 项数 | 典型断言 |
 |---|---|---|
@@ -53,6 +53,11 @@
 - **定点掉电**：`MXFS_TEST_CRASH=journal` 让进程恰好死在"日志写完、超级块未写"的瞬间（这个窗口只有微秒级，随机 kill 撞不到），下次打开必须补齐
 - **跨系统垃圾**：`import` / `export` 默认跳过 `.DS_Store`、`._*`、`Thumbs.db`、`System Volume Information`、`$RECYCLE.BIN` 等；`--keep-junk` 才保留
 
+## v0.1.9 新增的检查（折叠名字、元数据往返）
+
+- **--casefold 卷**：`/Docs/README` 能用 `/docs/readme` 读到；`mkdir /docs/ReadMe` 要拒掉并指出已有 `README`；macOS 的 NFD 写法（`cafe` + U+0301）与 NFC 写法是同一个名字，目录里绝不能出现第二份；`fsck` 通过
+- **--xattrs/--times 往返**：300 KiB 属性 + 权限 640 经"导出成普通目录 → 导入新卷"后逐字节一致；默认导出不写 `.mxfs-meta.json`；该文件永远不会被当成用户文件导进镜像
+
 ## v0.1.7 新增的检查（大扩展属性）
 
 - **大属性往返**：2 MiB 属性 `xattr-set --from` 写入、`xattr-get` 逐字节读回，`fsck` 干净，`stat` 标出"外置"
@@ -70,7 +75,7 @@
 ## 怎么用
 
 ```bash
-make audit              # 全部 56 项
+make audit              # 全部 58 项
 python3 tests/audit.py mkfs cp   # 只跑某几组，改代码时快速回归
 ```
 

@@ -62,7 +62,11 @@ const (
 	FlagCompress  uint32 = 1 << 1
 	FlagDedup     uint32 = 1 << 2
 	FlagReplicas  uint32 = 1 << 3
+	FlagCasefold  uint32 = 1 << 4 // 名字不区分大小写并按 NFD 比较（跨 macOS/Windows 友好）
 )
+
+// allKnownFlags 是本实现认识的全部特性位；其余一律视为"新版本才有"。
+const allKnownFlags = FlagEncrypted | FlagCompress | FlagDedup | FlagReplicas | FlagCasefold
 
 func (s *Super) Encrypted() bool { return s.Flags&FlagEncrypted != 0 }
 
@@ -203,6 +207,7 @@ type FormatOptions struct {
 	Dedup      bool
 	Replicas   int
 	Label      string
+	Casefold   bool
 }
 
 // Format 在设备上创建空文件系统。
@@ -234,6 +239,9 @@ func Format(dev disk.BlockIO, opt FormatOptions) (*FS, error) {
 	}
 	if opt.Replicas == 2 {
 		sup.Flags |= FlagReplicas
+	}
+	if opt.Casefold {
+		sup.Flags |= FlagCasefold
 	}
 	copy(sup.Label[:], opt.Label)
 

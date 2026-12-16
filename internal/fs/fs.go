@@ -27,7 +27,8 @@ type FS struct {
 	// 否则一次写爆盘的失败操作会永久占住这些块（直到下次 GC）。
 	curAlloc []uint64
 
-	ro bool // 以只读方式打开：所有写事务直接拒绝
+	ro       bool   // 以只读方式打开：所有写事务直接拒绝
+	roReason string // 只读的原因（--ro 或卷带未知特性位）
 	// journalReplayed 表示这次打开靠事务日志补齐了一次未完成的提交
 	journalReplayed bool
 
@@ -178,6 +179,12 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 	dev.SetSealer(fs.sealer)
 	fs.sup = *sup
 	fs.ro = opt.ReadOnly
+	// 认不出的特性位一律"只读打开"：格式文档的承诺是 flags 必须理解才可写，
+	// 免得老版本对着新卷乱写（折叠卷 bit4 就是这类）。读仍然可用。
+	if unknown := fs.sup.Flags &^ allKnownFlags; unknown != 0 {
+		fs.ro = true
+		fs.roReason = fmt.Sprintf("卷带有本版本不认识的特性位 %#x，只能只读打开（换新版 mxfs，或复制一份到旧格式再用）", unknown)
+	}
 	fs.used = newBitset(sup.TotalBlocks)
 	// 事务日志：上次提交只写完了日志、没来得及写超级块（掉电/被杀），
 	// 这里把日志里的超级块补上。块在写日志之前就已落盘，所以补齐是安全的。
@@ -241,7 +248,11 @@ func (fs *FS) Begin() *Txn {
 	fs.curAlloc = fs.curAlloc[:0]
 	tx := &Txn{fs: fs}
 	if fs.ro {
-		tx.deny = fmt.Errorf("%w: 镜像以 --ro 方式打开，不能写入", ErrReadOnly)
+		reason := "镜像以 --ro 方式打开，不能写入"
+		if fs.roReason != "" {
+			reason = fs.roReason
+		}
+		tx.deny = fmt.Errorf("%w: %s", ErrReadOnly, reason)
 	}
 	return tx
 }
@@ -451,8 +462,8 @@ func (tx *Txn) lookup(dir uint64, name string) (*Inode, error) {
 	if name == "" || len(name) > MaxNameLen {
 		return nil, ErrInvalid
 	}
-	h := hashName(name)
-	v, ok, err := tx.fs.tree.Get(btreeDirentKey(dir, h))
+	k := tx.fs.direntKey(dir, name)
+	v, ok, err := tx.fs.tree.Get(k)
 	if err != nil {
 		return nil, err
 	}
@@ -464,11 +475,25 @@ func (tx *Txn) lookup(dir uint64, name string) (*Inode, error) {
 		return nil, err
 	}
 	for _, e := range es {
-		if e.Name == name {
+		if tx.fs.nameEq(e.Name, name) {
 			return tx.getInode(e.Ino)
 		}
 	}
 	return nil, ErrNotFound
+}
+
+// storedName 找出目录里与 name 在折叠口径下相同的那个"原始写法"。
+func (tx *Txn) storedName(dir uint64, name string) (string, bool) {
+	es, err := tx.getDirents(dir)
+	if err != nil {
+		return "", false
+	}
+	for _, e := range es {
+		if tx.fs.nameEq(e.Name, name) {
+			return e.Name, true
+		}
+	}
+	return "", false
 }
 
 // validateName 校验目录项名：不允许空、超长、路径分隔符、NUL、"." 与 ".."。
@@ -495,8 +520,7 @@ func (tx *Txn) addDirent(dir uint64, e DirEntry) error {
 	if err := validateName(e.Name); err != nil {
 		return err
 	}
-	h := hashName(e.Name)
-	k := btreeDirentKey(dir, h)
+	k := tx.fs.direntKey(dir, e.Name)
 	v, ok, err := tx.fs.tree.Get(k)
 	if err != nil {
 		return err
@@ -508,8 +532,13 @@ func (tx *Txn) addDirent(dir uint64, e DirEntry) error {
 			return err
 		}
 		for _, old := range es {
-			if old.Name == e.Name {
-				return ErrExists
+			if tx.fs.nameEq(old.Name, e.Name) {
+				if old.Name == e.Name {
+					return ErrExists
+				}
+				// 不区分大小写的卷上，"README" 与 "readme" 是同一个文件，
+				// 报"已存在"时把已有写法带上，用户才知道碰上的是谁。
+				return fmt.Errorf("%w: 本卷不区分大小写，已有 %q", ErrExists, old.Name)
 			}
 		}
 	}
@@ -521,8 +550,7 @@ func (tx *Txn) removeDirent(dir uint64, name string) error {
 	if err := tx.writable(); err != nil {
 		return err
 	}
-	h := hashName(name)
-	k := btreeDirentKey(dir, h)
+	k := tx.fs.direntKey(dir, name)
 	v, ok, err := tx.fs.tree.Get(k)
 	if err != nil {
 		return err
@@ -537,7 +565,7 @@ func (tx *Txn) removeDirent(dir uint64, name string) error {
 	out := es[:0]
 	found := false
 	for _, e := range es {
-		if e.Name == name {
+		if tx.fs.nameEq(e.Name, name) {
 			found = true
 			continue
 		}

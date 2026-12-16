@@ -8,13 +8,15 @@
 
 **一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容 + 事务日志，Linux / macOS / Windows 同一套格式、同一套实现。**
 
-- 代码量：约 6.3k 行 Go（核心 3 个包），46 个测试用例 + 12 步端到端演练 + 56 项行为审计 + 随机压测 + kill -9 断电演练，零第三方依赖（FUSE 适配层除外）
+- 代码量：约 6.3k 行 Go（核心 3 个包），53 个测试用例 + 12 步端到端演练 + 58 项行为审计 + 随机压测 + kill -9 断电演练，零第三方依赖（FUSE 适配层除外）
 - 实测：顺序写 21–51 MiB/s、顺序读 285–773 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
 - 大文件不吃内存：读写在 CLI 侧是流式的，190 MiB 文件导入时峰值内存 33 MB
 - 崩溃一致性：数据块 → **事务日志** → 超级块，掉电卡在中间也能在下次打开时按日志补齐；用"按写操作前缀重放"对每个掉电点验证，外加 `kill -9` 真实断电演练
 - 跨系统不产垃圾：`.DS_Store`、`._*`、`Thumbs.db`、`System Volume Information`、`$RECYCLE.BIN` 这类元数据在 import/export 时默认跳过（`--keep-junk` 可保留）
 - 跨系统不撞名：导出到 Windows / macOS 时自动避让大小写冲突（`a.txt` 与 `A.TXT` 不会互相覆盖）、Windows 设备名（`CON` → `_CON`）和结尾点/空格；`--portable` 可在 Linux 上预先整理
 - 截断讲规矩：`mxfs truncate` 精确到字节，扩展部分是稀疏空洞（不占块），截短后再伸长不会把旧内容重新露出来
+- 名字可折叠：`mkfs --casefold` 让 `README` 与 `readme`、macOS 的 NFD `café` 与 Windows 的 NFC `café` 都是同一个名字，不再"来回插一次长两份"
+- 元数据可随身：`export --xattrs --times` 把扩展属性（含资源分支）、权限、修改时间写进各目录的 `.mxfs-meta.json`，`import --xattrs --times` 原样贴回
 
 仓库：<https://github.com/Lxy-code-c/MergeXFS> · 六平台二进制见 [最新 Release](https://github.com/Lxy-code-c/MergeXFS/releases/latest) · 全部命令见 [docs/CLI.md](docs/CLI.md)，异常路径的审计矩阵见 [docs/AUDIT.md](docs/AUDIT.md)
 
@@ -217,7 +219,7 @@ go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密
 ./tests/crash.sh              # 每轮写到一半 kill -9，验证重开/内容/体检三件事
 make crash ROUNDS=30          # 同上，轮数可调
 make stress SEED=3 STEPS=200  # 随机压测：随机 put/cp/cp -r/rm/mv，收尾导出整卷逐字节比对
-make audit                    # 全量行为审计：56 项异常路径 + 坏镜像 + 边界参数，一次报全部问题
+make audit                    # 全量行为审计：58 项异常路径 + 坏镜像 + 边界参数，一次报全部问题
 ./examples/tour.sh            # 五分钟体验脚本（演示 + 讲解）
 ```
 

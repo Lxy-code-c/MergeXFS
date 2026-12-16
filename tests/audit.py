@@ -747,11 +747,59 @@ def _():
     assert ".DS_Store" in os.listdir(os.path.join(out2, "x"))
 
 
+@case("cross", "--casefold 卷：大小写与 NFD/NFC 写法都是同一个文件，只留一份")
+def _():
+    p = img("cf.mxfs", "--casefold")
+    mx("mkdir", p, "/Docs")
+    mx("put", p, wf("cf.bin", b"data"), "/Docs/README")
+    assert b"data" in mx("cat", p, "/docs/readme").stdout, "大小写不同的路径读不到"
+    q = mx("mkdir", p, "/docs/ReadMe", ok=False)
+    assert err_has(q, "已有") and err_has(q, "README"), q.stderr.decode()
+    assert len([x for x in mx("ls", p, "/Docs").stdout.decode().splitlines() if x.strip()]) == 1, "目录里长出了第二份"
+    mx("put", p, wf("cf2.bin", b"nf"), "/café.txt")
+    assert b"nf" in mx("cat", p, "/cafe\u0301.txt").stdout, "NFD 写法读不到 NFC 名字"
+    q = mx("mkdir", p, "/CAFÉ.txt", ok=False)
+    assert err_has(q, "已有"), q.stderr.decode()
+    mx("fsck", p)
+
+
+@case("cross", "--xattrs/--times 往返：资源分支和修改时间能跨普通目录带回来")
+def _():
+    p = img("meta.mxfs")
+    payload = wf("meta.bin", bytes((i * 91 + 5) % 251 for i in range(300 * 1024)))
+    mx("put", p, wf("meta-src.bin", b"payload"), "/doc.bin")
+    mx("xattr-set", p, "/doc.bin", "user.resourcefork", "--from", payload)
+    mx("chmod", p, "/doc.bin", "640")
+    out = os.path.join(WORK, "meta-out")
+    mx("export", p, out, "--xattrs", "--times")
+    meta = os.path.join(out, ".mxfs-meta.json")
+    assert os.path.exists(meta), "没有生成 .mxfs-meta.json"
+    assert os.stat(os.path.join(out, "doc.bin")).st_mode & 0o777 == 0o640, "权限没带出来"
+    p2 = img("meta2.mxfs")
+    mx("import", p2, out, "/", "--xattrs", "--times")
+    got = mx("xattr-get", p2, "/doc.bin", "user.resourcefork").stdout
+    want = open(payload, "rb").read()
+    assert got[: len(want)] == want, f"属性没带回来: {len(got)} vs {len(want)}"
+    assert b"payload" in mx("cat", p2, "/doc.bin").stdout
+    st = mx("stat", p2, "/doc.bin").stdout.decode()
+    assert "640" in st, st
+    # 默认导出不带属性；import 也不会把 .mxfs-meta.json 本身吃进镜像
+    out2 = os.path.join(WORK, "meta-out2")
+    mx("export", p, out2)
+    assert not os.path.exists(os.path.join(out2, ".mxfs-meta.json")), "没开 --xattrs 也写了元数据文件"
+    p3 = img("meta3.mxfs")
+    mx("import", p3, out2, "/")
+    assert ".mxfs-meta.json" not in mx("ls", p3, "/").stdout.decode(), "元数据文件被当成用户文件导进去了"
+    q = mx("xattr-get", p3, "/doc.bin", "user.resourcefork", ok=False)
+    assert err_has(q, "扩展属性不存在"), q.stderr.decode()
+    mx("fsck", p3)
+
+
 GROUPS = set(sys.argv[1:])
 
 
 def main():
-    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk"]
+    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross"]
     fails = 0
     for g in order:
         rows = [r for r in results if r[0] == g]

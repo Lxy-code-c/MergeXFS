@@ -53,7 +53,7 @@
 | 32 | 8 | rootPtr | B+ 树根块号 |
 | 40 | 8 | snapSeq | 快照 ID 分配器 |
 | 48 | 8 | nextIno | inode 号分配器 |
-| 56 | 4 | flags | bit0 加密 · bit1 压缩 · bit2 去重 · bit3 双副本 |
+| 56 | 4 | flags | bit0 加密 · bit1 压缩 · bit2 去重 · bit3 双副本 · bit4 名字折叠（casefold） |
 | 60 | 4 | kdfIter | PBKDF2-HMAC-SHA256 迭代次数（默认 120000） |
 | 64 | 16 | salt | KDF 盐（随机） |
 | 80 | 16 | uuid | 卷 UUID |
@@ -129,6 +129,14 @@ type u8 | ino u64 | arg u64
 | `0x0A` | (ino, 0) | 符号链接目标（UTF-8 原文） |
 
 `nameHash` = FNV-1a 64 位。`hashHi/hashLo` = SHA-256(记录原文) 的前 16 字节。
+
+**折叠卷（flags bit4）**：`nameHash` 改按"折叠名"计算，取值时按折叠名逐项比较；目录项里存的仍是用户写的原始名字。折叠 = Unicode canonical NFD 分解后逐 rune 小写：
+
+- `README` 与 `readme` 是同一个名字，`mkdir readme` 会被拒绝并指出已有 `README`
+- macOS 的 NFD 写法（`cafe` + U+0301）与 Windows 的 NFC 写法（`café`，U+00E9）是同一个名字——这正是 exFAT/APFS 卷来回插之后"同一份文件长两份"的根源
+- 重音本身有区别的名字（`café` 与 `cafe`）**不会**被合并：只做规范等价，不做"去重音"
+
+非折叠卷（默认）不做任何折叠，行为与 v0.1.8 完全一致。
 
 ### 4.3 节点布局（payload 4048 字节）
 

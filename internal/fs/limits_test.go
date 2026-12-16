@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+
+	"mergexfs/internal/disk"
 )
 
 // TestTruncateZeroesTail 截短再伸长时，旧的尾巴不能重新露出来。
@@ -90,5 +92,73 @@ func TestSymlinkTargetLimit(t *testing.T) {
 	}
 	if err := f.Symlink("", "/empty"); err == nil {
 		t.Fatal("空目标应当被拒绝")
+	}
+}
+
+// TestCreateTruncatesExistingFile Create 到已存在文件时必须是"打开并截断"，
+// 而且截断要真的落盘（以前事务没提交，静默什么都没做）。
+func TestCreateTruncatesExistingFile(t *testing.T) {
+	f, dev := mkfsMem(t, 512, FormatOptions{})
+	defer f.Close()
+
+	if err := f.WriteFile("/a", bytes.Repeat([]byte("x"), 5000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Create("/a", 0644); err != nil {
+		t.Fatal(err)
+	}
+	if in, err := f.Stat("/a"); err != nil || in.Size != 0 {
+		t.Fatalf("Create 后大小应为 0: size=%d err=%v", in.Size, err)
+	}
+	f.Close()
+	f2 := reopen(t, dev, "")
+	defer f2.Close()
+	if in, err := f2.Stat("/a"); err != nil || in.Size != 0 {
+		t.Fatalf("重开后截断丢失: size=%d err=%v", in.Size, err)
+	}
+}
+
+// TestUnknownFlagsReadOnly 卷上带着本版本不认识的特性位时，必须只读打开：
+// 读得到，写要拒，并说清原因（而不是闷头按自己理解去写坏别人的新格式）。
+func TestUnknownFlagsReadOnly(t *testing.T) {
+	f, dev := mkfsMem(t, 256, FormatOptions{})
+	if err := f.WriteFile("/a", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// 手工给两个超级块都塞上未知特性位（模拟"新版本卷被老版本打开"）
+	buf := make([]byte, disk.BlockSize)
+	for _, slot := range []uint64{SuperA, SuperB} {
+		if err := dev.ReadRaw(slot, buf); err != nil {
+			t.Fatal(err)
+		}
+		sup, err := decodeSuper(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sup.Flags |= 1 << 20
+		if err := dev.WriteRaw(slot, sup.encode()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f2, err := Open(dev, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	got, err := f2.ReadAll("/a")
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("只读打开后读不到数据: %v", err)
+	}
+	err = f2.WriteFile("/b", []byte("x"))
+	if err == nil {
+		t.Fatal("未知特性位下写入应当被拒绝")
+	}
+	if !strings.Contains(err.Error(), "不认识的特性位") {
+		t.Fatalf("只读原因不清楚: %v", err)
 	}
 }

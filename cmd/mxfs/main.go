@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,7 +23,7 @@ import (
 const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
 
 用法:
-  mxfs mkfs <镜像> --size 64M [--pass 口令] [--no-compress] [--no-dedup] [--replicas 2] [--label 名称]
+  mxfs mkfs <镜像> --size 64M [--pass 口令] [--no-compress] [--no-dedup] [--replicas 2] [--label 名称] [--casefold]
   mxfs info <镜像>
   mxfs ls   <镜像> [路径] [-l]
   mxfs stat <镜像> <路径>
@@ -46,8 +47,8 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs gc   <镜像>
   mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
   mxfs grow <镜像> <新大小>
-  mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable]  # 导出为普通目录（默认要求目标为空，-f 合并覆盖）
-  mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] # 把普通目录导入文件系统
+  mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]
+  mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]
   mxfs bench <镜像> [--size 64M]
   mxfs mount <镜像> <挂载点>              # 需要 -tags fuse 构建
   mxfs version                            # 打印版本
@@ -220,6 +221,7 @@ func cmdMkfs(args []string) error {
 	noDedup := fl.Bool("no-dedup", false, "关闭块级去重")
 	replicas := fl.Int("replicas", 1, "数据副本数（1 或 2，2 支持自愈）")
 	label := fl.String("label", "", "卷标")
+	casefold := fl.Bool("casefold", false, "名字不区分大小写、按 NFD 比较（跨 macOS/Windows 不产生重复文件）")
 	force := fl.Bool("f", false, "覆盖已存在的镜像")
 	flags, pos := splitArgs(args)
 	fl.Parse(append(flags, pos...))
@@ -262,6 +264,7 @@ func cmdMkfs(args []string) error {
 		Dedup:      !*noDedup,
 		Replicas:   *replicas,
 		Label:      *label,
+		Casefold:   *casefold,
 	})
 	if err != nil {
 		return err
@@ -269,8 +272,8 @@ func cmdMkfs(args []string) error {
 	sup := f.Super()
 	fmt.Printf("已创建 MergeXFS 卷: %s\n", path)
 	fmt.Printf("  大小     : %s (%d 块 × 4KiB)\n", humanBytes(int64(nblk)*disk.BlockSize), nblk)
-	fmt.Printf("  特性     : 压缩=%v 去重=%v 副本=%d 加密=%v\n", sup.Flags&fs.FlagCompress != 0,
-		sup.Flags&fs.FlagDedup != 0, *replicas, sup.Encrypted())
+	fmt.Printf("  特性     : 压缩=%v 去重=%v 副本=%d 加密=%v 大小写敏感=%v\n", sup.Flags&fs.FlagCompress != 0,
+		sup.Flags&fs.FlagDedup != 0, *replicas, sup.Encrypted(), sup.Flags&fs.FlagCasefold == 0)
 	fmt.Printf("  UUID     : %x\n", sup.UUID[:8])
 	return f.Close()
 }
@@ -338,6 +341,11 @@ func cmdInfo(f *fs.FS) error {
 	fmt.Printf("  特性      : 压缩=%v 去重=%v 副本=%v 加密=%v\n",
 		sup.Flags&fs.FlagCompress != 0, sup.Flags&fs.FlagDedup != 0,
 		sup.Flags&fs.FlagReplicas != 0, sup.Encrypted())
+	if sup.Flags&fs.FlagCasefold != 0 {
+		fmt.Printf("  名字比较  : 不区分大小写 + NFD 规范分解（macOS/Windows 写法视为同一名字）\n")
+	} else {
+		fmt.Printf("  名字比较  : 区分大小写\n")
+	}
 	fmt.Printf("  元数据    : 树高 %d\n", f.Tree().Depth())
 	if snaps, err := f.Snapshots(); err == nil {
 		fmt.Printf("  快照      : %d 个\n", len(snaps))
@@ -846,6 +854,9 @@ func cmdDf(f *fs.FS, args []string) error {
 	fmt.Printf("%-14s %12s %12s %12s %5.1f%%\n", "mergexfs",
 		humanBytes(int64(total)*disk.BlockSize), humanBytes(int64(used)*disk.BlockSize),
 		humanBytes(int64(free)*disk.BlockSize), 100*float64(used)/float64(total))
+	if f.Super().Flags&fs.FlagCasefold != 0 {
+		fmt.Println("名字比较: 不区分大小写 + NFD 规范分解（跨 macOS/Windows 同名只有一份）")
+	}
 	return nil
 }
 
@@ -993,6 +1004,7 @@ func cmdGrow(args []string) error {
 
 func cmdExport(f *fs.FS, args []string) error {
 	force, keepJunk, portable := false, false, false
+	withXattrs, withTimes := false, false
 	var rest []string
 	for _, a := range args {
 		switch a {
@@ -1005,6 +1017,12 @@ func cmdExport(f *fs.FS, args []string) error {
 		case "--portable":
 			portable = true
 			continue
+		case "--xattrs":
+			withXattrs = true
+			continue
+		case "--times":
+			withTimes = true
+			continue
 		}
 		rest = append(rest, a)
 	}
@@ -1014,7 +1032,7 @@ func cmdExport(f *fs.FS, args []string) error {
 	portability := portable || defaultCaseInsensitive()
 	caseInsensitive := portable || defaultCaseInsensitive()
 	if len(rest) < 1 {
-		return fmt.Errorf("用法: mxfs export <镜像> <本地目录> [-f] [--keep-junk]")
+		return fmt.Errorf("用法: mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]")
 	}
 	dst := rest[0]
 	junk := 0
@@ -1037,6 +1055,7 @@ func cmdExport(f *fs.FS, args []string) error {
 		// 同一个目录里名字大小写不同（README / readme），在 Windows、macOS 上会互相覆盖，
 		// 这里按出现顺序加 ~2 后缀，绝不静默丢文件。
 		taken := map[string]bool{}
+		meta := map[string]metaEntry{}
 		for _, e := range ents {
 			// 防御性检查：镜像可能是第三方构造的，若塞入 ".." 或含路径分隔符的名字，
 			// 直接 Join 会把内容写到目标目录之外，这里一律跳过并告警。
@@ -1071,10 +1090,31 @@ func cmdExport(f *fs.FS, args []string) error {
 			if len(in.Xattrs) > 0 {
 				xattrItems++
 			}
+			if withXattrs || withTimes {
+				me := metaEntry{}
+				if withTimes {
+					me.Mode = in.Mode & 0o777
+					me.Mtime = in.Mtime
+				}
+				if withXattrs && len(in.Xattrs) > 0 {
+					me.Xattrs = map[string]string{}
+					for _, x := range in.Xattrs {
+						v, err := f.GetXattr(fp, x.Name)
+						if err != nil {
+							return fmt.Errorf("读取 %s 的扩展属性 %s 失败: %w", fp, x.Name, err)
+						}
+						me.Xattrs[x.Name] = base64.StdEncoding.EncodeToString(v)
+					}
+				}
+				meta[e.Name] = me
+			}
 			switch e.Type {
 			case fs.TypeDir:
 				if err := walk(fp, lp); err != nil {
 					return err
+				}
+				if withTimes && in.Mtime > 0 {
+					os.Chtimes(lp, time.Unix(in.Mtime, 0), time.Unix(in.Mtime, 0))
 				}
 			case fs.TypeSymlink:
 				t, _ := f.Readlink(fp)
@@ -1094,7 +1134,13 @@ func cmdExport(f *fs.FS, args []string) error {
 				if err := out.Close(); err != nil {
 					return err
 				}
+				if withTimes && in.Mtime > 0 {
+					os.Chtimes(lp, time.Unix(in.Mtime, 0), time.Unix(in.Mtime, 0))
+				}
 			}
+		}
+		if err := writeMeta(local, meta); err != nil {
+			return err
 		}
 		return nil
 	}
@@ -1113,23 +1159,34 @@ func cmdExport(f *fs.FS, args []string) error {
 		fmt.Printf("已避让 %d 个大小写冲突的名字（加 ~2 后缀），文件名保持不变的那份优先\n", renamed)
 	}
 	if xattrItems > 0 {
-		fmt.Printf("注意: %d 个文件带扩展属性，导出为普通目录不会带上它们（属性只存在镜像里，用 xattr-get 单独取）\n", xattrItems)
+		if withXattrs {
+			fmt.Printf("已把 %d 个文件的扩展属性写进各目录的 %s（再 import --xattrs 就能贴回镜像）\n", xattrItems, metaFileName)
+		} else {
+			fmt.Printf("注意: %d 个文件带扩展属性，这次没导出（加 --xattrs 会写进 %s 一起带走）\n", xattrItems, metaFileName)
+		}
 	}
 	return nil
 }
 
 func cmdImport(f *fs.FS, args []string) error {
-	keepJunk := false
+	keepJunk, withXattrs, withTimes := false, false, false
 	var rest []string
 	for _, a := range args {
-		if a == "--keep-junk" {
+		switch a {
+		case "--keep-junk":
 			keepJunk = true
+			continue
+		case "--xattrs":
+			withXattrs = true
+			continue
+		case "--times":
+			withTimes = true
 			continue
 		}
 		rest = append(rest, a)
 	}
 	if len(rest) < 2 {
-		return fmt.Errorf("用法: mxfs import <镜像> <本地目录> <目标路径> [--keep-junk]")
+		return fmt.Errorf("用法: mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]")
 	}
 	src, dst := rest[0], rest[1]
 	count, bytesTotal, junk := 0, int64(0), 0
@@ -1145,6 +1202,9 @@ func cmdImport(f *fs.FS, args []string) error {
 		}
 		// 跨系统元数据（.DS_Store / Thumbs.db / System Volume Information…）默认不收，
 		// 否则换个系统挂上来就是一屏怪文件。
+		if info.Name() == metaFileName {
+			return nil // 旁挂的元数据自己不吃，只在第二轮里贴回属性
+		}
 		if !keepJunk && fs.IsJunkName(info.Name()) {
 			junk++
 			if info.IsDir() {
@@ -1172,6 +1232,14 @@ func cmdImport(f *fs.FS, args []string) error {
 		if err != nil {
 			return err
 		}
+		// 权限跟着源文件走（以前一律按默认 mode 落盘，拷完权限全变了）
+		if perm := info.Mode().Perm(); perm != 0 {
+			f.Chmod(target, uint32(perm))
+		}
+		if withTimes {
+			mt := info.ModTime().Unix()
+			f.Utimens(target, mt, mt)
+		}
 		count++
 		bytesTotal += n
 		return nil
@@ -1184,7 +1252,58 @@ func cmdImport(f *fs.FS, args []string) error {
 		}
 		return err
 	}
+	// 第二轮：把 --xattrs / --times 旁挂的元数据贴回去（目录先建好、文件先落地才贴得上）
+	restored, failed := 0, 0
+	if withXattrs || withTimes {
+		_ = filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
+			if err != nil || !info.IsDir() {
+				return nil
+			}
+			files, err := readMeta(p)
+			if err != nil {
+				if !os.IsNotExist(err) {
+					fmt.Fprintf(os.Stderr, "警告: 读取 %s 失败: %v\n", filepath.Join(p, metaFileName), err)
+				}
+				return nil
+			}
+			rel, _ := filepath.Rel(src, p)
+			base := strings.TrimSuffix(dst, "/")
+			if rel != "." {
+				base += "/" + filepath.ToSlash(rel)
+			}
+			for name, me := range files {
+				target := strings.TrimSuffix(base, "/") + "/" + name
+				if withXattrs {
+					for k, b64 := range me.Xattrs {
+						v, err := base64.StdEncoding.DecodeString(b64)
+						if err != nil {
+							fmt.Fprintf(os.Stderr, "警告: %s 的属性 %s 不是合法 base64，跳过\n", target, k)
+							failed++
+							continue
+						}
+						if err := f.SetXattr(target, k, v); err != nil {
+							fmt.Fprintf(os.Stderr, "警告: 给 %s 写属性 %s 失败: %v\n", target, k, err)
+							failed++
+							continue
+						}
+						restored++
+					}
+				}
+				if withTimes && me.Mtime > 0 {
+					f.Utimens(target, me.Mtime, me.Mtime)
+				}
+			}
+			return nil
+		})
+	}
 	fmt.Printf("已导入 %d 个文件 (%s) 到 %s\n", count, humanBytes(bytesTotal), dst)
+	if restored > 0 || failed > 0 {
+		fmt.Printf("已贴回 %d 条扩展属性", restored)
+		if failed > 0 {
+			fmt.Printf("（%d 条失败，见上方警告）", failed)
+		}
+		fmt.Println()
+	}
 	if junk > 0 {
 		fmt.Printf("已跳过 %d 个系统垃圾项（.DS_Store / Thumbs.db / System Volume Information 之类），要保留加 --keep-junk\n", junk)
 	}

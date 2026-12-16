@@ -59,6 +59,7 @@ mxfs mkfs vault.mxfs --size 4G --pass '正确马电池订书钉'
 | `mxfs link <镜像> <已存在> <新路径>` | 硬链接（目录不行） |
 | `mxfs symlink <镜像> <目标> <链接路径>` | 符号链接（可以悬空）；目标最长 4000 字节，超了直接报错而不是含糊的"键值过大" |
 | `mxfs truncate <镜像> <路径> <新大小>` | 截断/扩展，**按字节精确**（不按块取整）；扩展出来的是稀疏空洞，不占数据块；截短时半块的尾巴会清零，不会把旧内容留到下次伸长 |
+| `mxfs mkfs --casefold` | 建一个名字不区分大小写、按 NFD 比较的卷（macOS/Windows 写法视为同一个名字） |
 | `mxfs xattr-set / xattr-get` | 扩展属性；小属性内联在 inode 里，大属性（几十 KB～16 MiB）自动分块外置，`--from <文件>` 从本地文件读值 |
 
 ### 复制为什么这么快
@@ -95,8 +96,8 @@ mxfs cp disk.mxfs /docs /docs-backup -r       # 整个目录树（含权限 / xa
 
 | 命令 | 说明 |
 |---|---|
-| `mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable]` | 把整卷投影成普通目录树（文件、目录、符号链接、权限都还原）。**目标非空默认拒绝**，`-f` 才合并覆盖；Windows 建不出来的字符按 `%XX` 转义；跨系统元数据（`.DS_Store` 等）默认跳过；导到 Windows/macOS 时自动避让大小写冲突（`~2` 后缀）、设备名（`CON` → `_CON`）、结尾点/空格。在 Linux 上可用 `--portable` 强制这套规则，提前整理好要拷去 Windows 的目录 |
-| `mxfs import <镜像> <本地目录> <目标路径> [--keep-junk]` | 把普通目录导入卷内。默认跳过跨系统元数据：`.DS_Store`、`._*`、`.Spotlight-V100`、`.Trashes`、`System Volume Information`、`$RECYCLE.BIN`、`Thumbs.db`、`desktop.ini`、`pagefile.sys` 等；要保留加 `--keep-junk` |
+| `mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]` | 把整卷投影成普通目录树（文件、目录、符号链接、权限都还原）。**目标非空默认拒绝**，`-f` 才合并覆盖；Windows 建不出来的字符按 `%XX` 转义；跨系统元数据（`.DS_Store` 等）默认跳过；导到 Windows/macOS 时自动避让大小写冲突（`~2` 后缀）、设备名（`CON` → `_CON`）、结尾点/空格。在 Linux 上可用 `--portable` 强制这套规则，提前整理好要拷去 Windows 的目录 |
+| `mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]` | 把普通目录导入卷内（权限始终跟着源文件走）。默认跳过跨系统元数据：`.DS_Store`、`._*`、`.Spotlight-V100`、`.Trashes`、`System Volume Information`、`$RECYCLE.BIN`、`Thumbs.db`、`desktop.ini`、`pagefile.sys` 等；要保留加 `--keep-junk` |
 | `mxfs mount <镜像> <挂载点>` | FUSE 挂载，需要 `-tags fuse` 构建；Linux 需 fuse3，macOS 需 macFUSE |
 
 ## 基准
@@ -120,3 +121,15 @@ mxfs bench <镜像> --size 32M     # 4 KiB / 64 KiB / 1 MiB 三种粒度的顺�
 | `错误: 镜像正被另一个进程使用...` | 另一个 `mxfs` 正在改同一个镜像 | 等它结束；若是被强杀残留，按提示删锁文件 |
 | `错误: 镜像太小，至少 64 块（256KiB）` | `--size` 太小 | 至少 256 KiB |
 | `错误: 目标大小不大于当前` | `grow` 传了更小的值 | 只支持扩容，不支持缩容 |
+
+### 让扩展属性与时间跟着文件走
+
+普通目录装不下扩展属性，macOS 的资源分支（几十 KB～MB）就存在这里。要跨系统搬完整文件：
+
+```bash
+mxfs export disk.mxfs /tmp/out --xattrs --times   # 每个目录多一份 .mxfs-meta.json
+# 拷到 U 盘 / 网盘，到另一台机器
+mxfs import other.mxfs /tmp/out /docs --xattrs --times
+```
+
+`.mxfs-meta.json` 只记录"该目录里哪些文件带属性、权限和修改时间"，值为 base64；不含这个开关时什么都不写，默认行为与以前一致。这个文件本身永远不会被导入成用户文件。

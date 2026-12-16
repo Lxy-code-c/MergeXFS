@@ -142,6 +142,25 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 		}
 	}
 
+	// 不区分大小写的卷上，同一目录里不允许两个名字折叠后相同——
+	// 那正是 exFAT/APFS 卷在两套系统之间来回插之后"同一份文件长两个"的源头。
+	if fs.casefold() {
+		seen := map[string]map[string]string{}
+		for _, d := range dirents {
+			m := seen[d.dir]
+			if m == nil {
+				m = map[string]string{}
+				seen[d.dir] = m
+			}
+			f := foldName(d.e.Name)
+			if prev, ok := m[f]; ok && prev != d.e.Name {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("目录 %s 里 %q 与 %q 折叠后同名（本卷不区分大小写，二者应只有一个）", d.dir, prev, d.e.Name))
+				continue
+			}
+			m[f] = d.e.Name
+		}
+	}
+
 	// 反向检查：除根之外，没有被任何目录项引用的 inode 就是孤儿（占着 inode 号和数据块）
 	orphans := make([]uint64, 0)
 	for ino := range inodes {
