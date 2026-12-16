@@ -156,7 +156,8 @@ mxfs mount disk.mxfs /mnt/mergexfs
 
 # 5) 当网络盘用：真 WebDAV 服务，Windows 资源管理器 / macOS Finder 直接连
 #    不需要 root、不需要 FUSE、不用装驱动
-mxfs webdav disk.mxfs --addr 127.0.0.1:8080 --user me --http-pass 强口令
+mxfs webdav disk.mxfs --addr 127.0.0.1:8080          # 只给本机
+mxfs webdav disk.mxfs --addr 0.0.0.0:8080 --user me --http-pass 强口令   # 给局域网用（必须带认证）
 #    Windows: 映射网络驱动器 -> http://127.0.0.1:8080/
 #    macOS  : Finder -> 前往 -> 连接服务器 -> http://127.0.0.1:8080/
 ```

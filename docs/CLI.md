@@ -41,6 +41,7 @@ mxfs mkfs vault.mxfs --size 4G --pass '正确马电池订书钉'
 mxfs webdav disk.mxfs --addr 127.0.0.1:8080            # 本机浏览器/命令行直接访问
 mxfs webdav disk.mxfs --addr 0.0.0.0:8080 --user me --http-pass 强口令   # 给别的机器用
 mxfs webdav disk.mxfs --addr 127.0.0.1:8080 --ro        # 只读分享
+mxfs webdav disk.mxfs --addr 0.0.0.0:8080 --allow-anonymous  # 内网匿名共享（默认禁止对外匿名）
 ```
 
 | 参数 | 说明 |

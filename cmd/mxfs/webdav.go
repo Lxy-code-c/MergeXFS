@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -28,13 +29,14 @@ const davNS = `xmlns:D="DAV:"`
 
 func cmdWebDAV(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("用法: mxfs webdav <镜像> [--addr 127.0.0.1:8080] [--user 用户 --pass 口令] [--ro]")
+		return fmt.Errorf("用法: mxfs webdav <镜像> [--addr 127.0.0.1:8080] [--user 用户 --http-pass 口令] [--ro] [--allow-anonymous]")
 	}
 	img := args[0]
 	pass := os.Getenv("MXFS_PASS")
 	addr := "127.0.0.1:8080"
 	var user, httpPass string
 	ro := false
+	allowAnon := false
 	for i := 1; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -54,12 +56,22 @@ func cmdWebDAV(args []string) error {
 			i++
 		case a == "--ro":
 			ro = true
+		case a == "--allow-anonymous":
+			allowAnon = true
 		default:
-			return fmt.Errorf("webdav: 不认识的参数 %s（支持 --addr --user --http-pass --pass --ro）", a)
+			return fmt.Errorf("webdav: 不认识的参数 %s（支持 --addr --user --http-pass --pass --ro --allow-anonymous）", a)
 		}
 	}
 	if (user == "") != (httpPass == "") {
 		return fmt.Errorf("webdav: --user 与 --http-pass 要一起给，否则等于没有认证")
+	}
+	// 没口令又监听在对外地址上，等于把整盘镜像（含删除/写入）交给整个网段。
+	// 以前只在启动日志里软提示一句，用户一个 --addr 0.0.0.0 就中招了，这里改成硬拦。
+	if user == "" && !listenLocalOnly(addr) && !allowAnon {
+		return fmt.Errorf("webdav: %s 不是回环地址，但没给 --user/--http-pass，任何人都能读写和删除。\n"+
+			"        要么加认证：--user 用户名 --http-pass 口令；\n"+
+			"        要么只给本机用：--addr 127.0.0.1:8080；\n"+
+			"        确实要在内网做匿名共享，再显式加 --allow-anonymous", addr)
 	}
 	dev, err := openImage(img)
 	if err != nil {
@@ -102,6 +114,23 @@ func cmdWebDAV(args []string) error {
 	return nil
 }
 
+// listenLocalOnly 判断监听地址是不是只对本机开放。
+// 空 host（":8080"）表示绑全部网卡，按"对外"处理——宁可多要一次 --allow-anonymous。
+func listenLocalOnly(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 type davServer struct {
 	vfs  *mxfs.FS
 	ro   bool
@@ -127,12 +156,17 @@ func cleanPath(p string) (string, bool) {
 	return c, true
 }
 
+// subtleEq 恒定时间比较，避免按字节提前返回泄露口令前缀。
+func subtleEq(a, b string) bool {
+	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
+}
+
 func (s *davServer) auth(w http.ResponseWriter, r *http.Request) bool {
 	if s.user == "" {
 		return true
 	}
 	u, p, ok := r.BasicAuth()
-	if ok && u == s.user && p == s.pass {
+	if ok && subtleEq(u, s.user) && subtleEq(p, s.pass) {
 		return true
 	}
 	w.Header().Set("WWW-Authenticate", `Basic realm="MergeXFS"`)
