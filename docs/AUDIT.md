@@ -12,7 +12,7 @@
 | `tests/crash.sh` | 真实 kill -9：重开后内容只能是旧的或完整的新内容，fsck 必须健康 |
 | `go test ./...` | 引擎内部不变量（B+ 树对拍、CoW、GC、掉电重放……） |
 
-## 58 项检查覆盖什么
+## 60 项检查覆盖什么
 
 | 组 | 项数 | 典型断言 |
 |---|---|---|
@@ -58,6 +58,13 @@
 - **--casefold 卷**：`/Docs/README` 能用 `/docs/readme` 读到；`mkdir /docs/ReadMe` 要拒掉并指出已有 `README`；macOS 的 NFD 写法（`cafe` + U+0301）与 NFC 写法是同一个名字，目录里绝不能出现第二份；`fsck` 通过
 - **--xattrs/--times 往返**：300 KiB 属性 + 权限 640 经"导出成普通目录 → 导入新卷"后逐字节一致；默认导出不写 `.mxfs-meta.json`；该文件永远不会被当成用户文件导进镜像
 
+## v0.1.9 新增的检查（跨系统口径 + 自洽性）
+
+- **折叠卷全流程**：`mkfs --casefold` 后 `Café`/`café`(NFD)/`CAFÉ` 是同一个文件，目录只留一份；`mkdir` 撞名报"已有 README"；`fsck` 干净
+- **元数据往返**：300 KiB 属性 + `chmod 640` 导出再导入，属性逐字节一致、权限与 mtime 都对；默认导出不写 `.mxfs-meta.json`，导入也不会把它当用户文件
+- **大小单位自洽**：用 mkfs/df 自己打印的 `64 MiB`、`1GiB` 能建卷；`64Z` 被拒且回显原话（曾经只认 `MB`，照着输出敲回来就报错）
+- **未知特性位只读**：手工把超级块 flags 塞一个未知位，`cat` 读得到、`put` 被拒并点名"不认识的特性位"（老版本不会写坏新卷）
+
 ## v0.1.7 新增的检查（大扩展属性）
 
 - **大属性往返**：2 MiB 属性 `xattr-set --from` 写入、`xattr-get` 逐字节读回，`fsck` 干净，`stat` 标出"外置"
@@ -75,7 +82,7 @@
 ## 怎么用
 
 ```bash
-make audit              # 全部 58 项
+make audit              # 全部 60 项
 python3 tests/audit.py mkfs cp   # 只跑某几组，改代码时快速回归
 ```
 

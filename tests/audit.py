@@ -795,11 +795,62 @@ def _():
     mx("fsck", p3)
 
 
+@case("ux", "大小单位自洽：mkfs 打印的 MiB / GiB 写法能原样回填")
+def _():
+    # 用 df/mkfs 自己打印的单位建卷，必须成功（曾经只认 MB/M，照着输出敲回来就报错）
+    p = os.path.join(WORK, "unit.mxfs")
+    out = mx("mkfs", "--size", "64 MiB", p).stdout.decode()
+    assert "MiB" in out or "MB" in out, out
+    mx("mkfs", "--size", "1GiB", os.path.join(WORK, "unit2.mxfs"))
+    assert b"1" in mx("df", p).stdout, "df 读不出卷"
+    q = mx("mkfs", "--size", "64Z", os.path.join(WORK, "unit3.mxfs"), ok=False)
+    assert err_has(q, "无法解析大小"), q.stderr.decode()
+    assert "64Z" in q.stderr.decode(), "报错里要回显用户原话"
+
+
+def crc32c(data: bytes) -> int:
+    """CRC-32C（Castagnoli），块头与超级块都用它。"""
+    tab = []
+    for n in range(256):
+        c = n
+        for _ in range(8):
+            c = (c >> 1) ^ 0x82F63B78 if c & 1 else c >> 1
+        tab.append(c)
+    crc = 0xFFFFFFFF
+    for b in data:
+        crc = tab[(crc ^ b) & 0xFF] ^ (crc >> 8)
+    return crc ^ 0xFFFFFFFF
+
+
+@case("ux", "只读闸门：未知特性位的卷读得到、写要报原因")
+def _():
+    p = img("fut.mxfs")
+    mx("put", p, wf("fut.bin", b"fut"), "/a")
+    # 手工把超级块 flags 塞一个未知位（模拟"新版本卷被老版本打开"）
+    # 超级块槽位是裸块（不走 48 字节密封头）：Flags 在 56，自身 CRC 在 140
+    flag_off = 56
+    crc_off = 140
+    for slot in (0, 1):
+        with open(p, "r+b") as f:
+            f.seek(slot * 4096)
+            blk = bytearray(f.read(4096))
+        flags = int.from_bytes(blk[flag_off:flag_off + 4], "big")
+        blk[flag_off:flag_off + 4] = (flags | (1 << 20)).to_bytes(4, "big")
+        blk[crc_off:crc_off + 4] = crc32c(bytes(blk[0:crc_off])).to_bytes(4, "big")
+        with open(p, "r+b") as f:
+            f.seek(slot * 4096)
+            f.write(blk)
+    out = mx("cat", p, "/a")
+    assert b"fut" in out.stdout, "未知特性位下连读都不行了"
+    q = mx("put", p, wf("fut2.bin", b"x"), "/b", ok=False)
+    assert "不认识的特性位" in q.stderr.decode(), q.stderr.decode()
+
+
 GROUPS = set(sys.argv[1:])
 
 
 def main():
-    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross"]
+    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross", "ux"]
     fails = 0
     for g in order:
         rows = [r for r in results if r[0] == g]

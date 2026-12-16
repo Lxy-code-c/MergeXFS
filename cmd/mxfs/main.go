@@ -138,10 +138,24 @@ func main() {
 	}
 }
 
+// normSizeUnit 统一大小写与单位：MiB/MiB/mib 都收，KB/K/MB/M/GB/G/TB/T 都收。
+// 早期只认 M/GB 几种，结果 mkfs 自己的输出写着 "64 MiB"，用户照着敲回来却报
+// "无法解析大小"，这种自相矛盾必须消掉。
+func normSizeUnit(s string) string {
+	// "64 MiB" 这种中间带空格的写法也收（df/mkfs 自己就这么打印）
+	s = strings.ReplaceAll(strings.TrimSpace(strings.ToUpper(s)), " ", "")
+	// 去掉 IEC 的 "i"：MIB -> MB、GIB -> GB；再交给后缀分支按 MB/M 处理
+	if strings.HasSuffix(s, "IB") {
+		s = strings.TrimSuffix(s, "IB") + "B"
+	}
+	return s
+}
+
 // parseByteSize 和 parseSize 的区别是"不按块向上取整"：
 // 文件截断要的是精确字节数，2 字节就是 2 字节，不能悄悄变成 4 KiB。
 func parseByteSize(s string) (int64, error) {
-	s = strings.TrimSpace(strings.ToUpper(s))
+	orig := s
+	s = normSizeUnit(s)
 	mult := int64(1)
 	switch {
 	case strings.HasSuffix(s, "KB"), strings.HasSuffix(s, "K"):
@@ -156,16 +170,20 @@ func parseByteSize(s string) (int64, error) {
 	case strings.HasSuffix(s, "TB"), strings.HasSuffix(s, "T"):
 		mult = 1 << 40
 		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "T")
+	case strings.HasSuffix(s, "B"):
+		mult = 1
+		s = strings.TrimSuffix(s, "B")
 	}
 	v, err := strconv.ParseFloat(s, 64)
 	if err != nil || v < 0 {
-		return 0, fmt.Errorf("无法解析大小 %q", s)
+		return 0, fmt.Errorf("无法解析大小 %q（支持 512、64K、64MB、8GiB 这类写法）", orig)
 	}
 	return int64(v * float64(mult)), nil
 }
 
 func parseSize(s string) (int64, error) {
-	s = strings.TrimSpace(strings.ToUpper(s))
+	orig := s
+	s = normSizeUnit(s)
 	mult := int64(1)
 	switch {
 	case strings.HasSuffix(s, "K"), strings.HasSuffix(s, "KB"):
@@ -180,10 +198,13 @@ func parseSize(s string) (int64, error) {
 	case strings.HasSuffix(s, "T"), strings.HasSuffix(s, "TB"):
 		mult = 1 << 40
 		s = strings.TrimSuffix(strings.TrimSuffix(s, "B"), "T")
+	case strings.HasSuffix(s, "B"):
+		mult = 1
+		s = strings.TrimSuffix(s, "B")
 	}
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil {
-		return 0, fmt.Errorf("无法解析大小 %q", s)
+	if err != nil || v < 0 {
+		return 0, fmt.Errorf("无法解析大小 %q（支持 512、64K、64MB、8GiB 这类写法）", orig)
 	}
 	b := int64(v * float64(mult))
 	if b%disk.BlockSize != 0 {

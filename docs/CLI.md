@@ -18,7 +18,7 @@ mxfs <子命令> <镜像> [参数...]
 
 | 命令 | 说明 |
 |---|---|
-| `mxfs mkfs <镜像> --size 64M` | 创建卷。`--size` 支持 `K/M/G/T`，最小 256 KiB |
+| `mxfs mkfs <镜像> --size 64M` | 创建卷。`--size` 支持 `64K`/`64MB`/`64 MiB`/`1.5GiB`/`2T`（大小写与空格都随意），最小 256 KiB |
 | `--label 归档卷` | 卷标（≤32 字节），`mxfs info` 能看到 |
 | `--no-compress` | 关闭透明压缩 |
 | `--no-dedup` | 关闭块级去重 |
