@@ -2,6 +2,7 @@ package fs
 
 import (
 	"io"
+	"os"
 )
 
 // ReadTo 把文件内容流式写到 w：一次只占一个 chunk 的内存，空洞照常补零。
@@ -77,8 +78,13 @@ func (fs *FS) WriteFrom(path string, r io.Reader) (int64, error) {
 			for i := n; i < ChunkSize; i++ {
 				buf[i] = 0
 			}
-			if werr := tx.writeChunk(in.Ino, chunk, buf); werr != nil {
-				return total, werr
+			// 整块全零就不落盘：留成空洞，文件大小照样算。
+			// 这样把一个 1 GiB 的零填充镜像导进来，卷上几乎不占块，
+			// 也省掉"解压出来还是零"的读放大。
+			if !allZero(buf) {
+				if werr := tx.writeChunk(in.Ino, chunk, buf); werr != nil {
+					return total, werr
+				}
 			}
 			chunk++
 			total += int64(n)
@@ -101,4 +107,76 @@ func (fs *FS) WriteFrom(path string, r io.Reader) (int64, error) {
 		return total, err
 	}
 	return total, nil
+}
+
+// allZero 判断一段字节是否全为 0。
+func allZero(b []byte) bool {
+	for _, c := range b {
+		if c != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadToSparse 把文件内容写进一个可定位的文件句柄，**空洞不落盘**：
+// 只有真的有数据的 chunk 才写，其余靠 Seek 跳过，最后 Truncate 到逻辑大小。
+//
+// 为什么单独做：`ReadTo` 会把空洞补成零字节写出去，一个 1 TiB 的稀疏文件
+// 导出就要 1 TiB 磁盘——这是真事（审计里就撞到 "no space left on device"）。
+// 稀疏导出在 Linux/macOS 上得到真正的空洞；Windows 上至少不会写一堆零。
+//
+// 返回（逻辑大小, 实际写出字节数, 错误）。
+func (fs *FS) ReadToSparse(path string, out *os.File) (int64, int64, error) {
+	tx := fs.BeginRead()
+	defer tx.Abort()
+
+	in, err := tx.resolve(path)
+	if err != nil {
+		return 0, 0, err
+	}
+	if in.IsDir() {
+		return 0, 0, ErrIsDir
+	}
+	if in.IsSymlink() {
+		return 0, 0, ErrIsSymlink
+	}
+	size := int64(in.Size)
+	// 先清空目标：下面会跳过全零块，目标里原有的旧字节必须不能留下来
+	// （get/export 传进来的通常是新建文件，但同一句柄被复用时也不会出错）。
+	if err := out.Truncate(0); err != nil {
+		return 0, 0, err
+	}
+	buf := make([]byte, ChunkSize)
+	// 只遍历真的有数据的 chunk：稀疏文件的空洞靠最后的 Truncate 撑出来。
+	// （逐个 chunk 探测在 1 TiB 稀疏文件上要 2.7 亿次查找，见 ExtentsOf 的注释）
+	chunks, err := fs.ExtentsOf(in.Ino)
+	if err != nil {
+		return size, 0, err
+	}
+	var written int64
+	for _, c := range chunks {
+		off := int64(c) * ChunkSize
+		if off >= size {
+			break
+		}
+		n := int64(ChunkSize)
+		if rem := size - off; rem < n {
+			n = rem
+		}
+		m, rerr := tx.ReadAt(in, off, buf[:n])
+		if m > 0 && !allZero(buf[:m]) {
+			if _, werr := out.WriteAt(buf[:m], off); werr != nil {
+				return size, written, werr
+			}
+			written += int64(m)
+		}
+		if rerr != nil && rerr != io.EOF {
+			return size, written, rerr
+		}
+	}
+	if err := out.Truncate(size); err != nil {
+		return size, written, err
+	}
+	return size, written, nil
 }

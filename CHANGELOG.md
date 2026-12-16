@@ -1,5 +1,39 @@
 # 版本记录
 
+## v0.1.11 — 稀疏不吃盘、目录删得干净、WebDAV 像个真盘
+
+这一版全是"用起来才知道疼"的问题：稀疏文件把盘写满、深目录删不掉、Finder 删文件夹失败。
+
+### 稀疏与超大文件
+- **`get` / `export` 保留空洞**：原来 1 TiB 稀疏文件会把目标盘写满（实测 8.6 GB 后 ENOSPC）。新增 `ReadToSparse` 只写真实数据块，空洞靠 `Truncate` 撑长度；配 `ExtentsOf`（B+ 树区间扫描）后 1 TiB 导出 18.9s → 1ms。新参数 `get --dense` 给不支持空洞的盘（FAT32、网络盘）用。
+- **`cat` 加保险**：>1 GiB 直接拒绝并给三条替代路；新增 `--limit 10M` 只读前 N 字节、`--force` 确认全打。
+- **`extents` 不再刷屏**：1 TiB 文件原来要打 2.7 亿行；现在默认前 200 条 + 汇总"chunk 总数 / 有数据 / 空洞 / 逻辑大小"，`--all` 才全列。
+
+### 硬链接与零填充（这一版真发现的语义丢失）
+- **导入/导出保留硬链接**：原来同一 inode 的多个名字被读成多份独立文件，内容重复占空间、改一处另一处不跟着变。现在导入按 `(dev, ino)` 建 `Link`，导出按镜像 inode 用 `os.Link` 重建；Windows 上拿不到 inode 就跳过（镜像内部照旧支持）。
+- **全零块留成空洞**：`WriteFrom` 遇到整块全零不再写数据块，`ReadToSparse` 导出时也把零块当空洞跳过（先 `Truncate(0)` 防旧字节残留）。实测 1 GiB 零文件导入 128 MiB 卷只占 1.55 MiB，导出到本地只占 8 KiB 且 md5 一致。
+
+### 目录与删除
+- **修复 `rm -r` 删不净**：`ListTree` 在 32 层截断，深层文件删不到，收尾 `Remove` 报"目录非空"。改用新的 `RemoveAll`（递归、不跟随符号链接、幂等、>512 层报"层级过深"）。40 层实测通过。
+
+### WebDAV（Finder / 资源管理器能当盘用）
+- `DELETE` 非空目录改为递归删除（原返回 409，删文件夹必失败）
+- `COPY` 带 `Depth: 0` 只建空目录（原报 409）
+- `MOVE`/`COPY` 目标在源内部 → `409`，不允许把目录搬进自己
+- `PUT` 到目录 → `405`；支持 `If-Match`（不匹配 `412`）与 `If-None-Match: *`（只在不存在时创建）
+- `GET` 跟随符号链接（8 跳），dangling → `404`，成环 → `508 Loop Detected`
+- `GET`/`PUT` 改流式：`davFile` 实现 `io.ReadSeeker` 交给 `http.ServeContent` 处理 `Range`，不再把整文件读进内存；上传也不再 `ReadAll`
+- `PROPFIND` 支持 `Depth: infinity`（递归 + 封顶 20000 条 + 32 层）
+
+### 文案
+- 快照不存在时列出现有快照（`Rollback` / `DeleteSnapshot`），去掉双层"错误: 路径不存在:"前缀
+- `import` 前置校验源目录；`get` 遇到符号链接给出实际指向与替代命令
+
+### 测试
+- 单测 55 → **60**（`ReadToSparse` 保空洞、40 层 `RemoveAll`、`ExtentsOf` 区间）
+- 审计 66 → **71**（稀疏 get/cat、深目录 rm -r、WebDAV 集合语义、随机损坏镜像不 panic）
+- `make check` 全绿；`go test -race ./internal/fs` 通过
+
 ## v0.1.10 — 2026-12-16
 
 这一轮补的是上一版结尾自己点出来的两个边界：**属性条数受 inode 限制**、**没有 FUSE 就没法当盘用**。顺手修掉了错误码映射的老毛病。

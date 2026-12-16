@@ -50,6 +50,10 @@ mxfs webdav disk.mxfs --addr 127.0.0.1:8080 --ro        # 只读分享
 | `--pass` | 加密卷的口令（别和 `--http-pass` 混了） |
 | `--ro` | 只读 |
 
+集合语义按 RFC 4918 走：`DELETE` 一个非空目录会**递归删干净**；`COPY` 目录默认深复制，带 `Depth: 0` 只建同名空目录；把目录 `MOVE`/`COPY` 到自己子孙里直接 `409`；`PUT` 到目录上 `405`；支持 `If-Match` / `If-None-Match`（`If-None-Match: *` 是"只在不存在时创建"）；`GET` 遇到符号链接会跟随（最多 8 跳，成环给 `508`，目标不存在给 `404`）。
+
+传输是**流式**的：`GET`/`PUT` 都只占一个 4 KiB 块的缓冲，下 4 GiB 文件也不会把内存吃满。
+
 支持的方法：`OPTIONS`、`GET`/`HEAD`（含 `Range` 断点续传）、`PUT`、`DELETE`、`MKCOL`、`PROPFIND`（`Depth: 0/1`）、`COPY`、`MOVE`（`Overwrite: T/F`）、`LOCK`/`UNLOCK`、`PROPPATCH`。
 
 各系统怎么连：
@@ -69,7 +73,7 @@ mxfs webdav disk.mxfs --addr 127.0.0.1:8080 --ro        # 只读分享
 | `mxfs ls <镜像> [路径] [-l]` | 列目录；`-l` 显示权限、链接数、大小、时间 |
 | `mxfs stat <镜像> <路径>` | 单个 inode 的详情（类型、权限、大小、链接数、时间） |
 | `mxfs df <镜像>` | 容量使用率（真实统计，来自可达性位图） |
-| `mxfs extents <镜像> <路径>` | 文件的物理块映射：chunk 号、物理块号、副本号、是否压缩、原始/存储长度 |
+| `mxfs extents <镜像> <路径> [--all]` | 文件的物理块映射：chunk 号、物理块号、副本号、是否压缩、原始/存储长度；默认只列 200 条并汇总空洞区间 |
 | `mxfs version` | 打印版本（`make build` 会自动注入 git 版本号） |
 
 ## 读写
@@ -77,8 +81,8 @@ mxfs webdav disk.mxfs --addr 127.0.0.1:8080 --ro        # 只读分享
 | 命令 | 说明 |
 |---|---|
 | `mxfs put <镜像> <本地文件> <目标路径>` | 导入文件（流式，内存占用与文件大小无关） |
-| `mxfs get <镜像> <路径> <本地文件>` | 导出文件 |
-| `mxfs cat <镜像> <路径>` | 输出到 stdout，可直接接管道 |
+| `mxfs get <镜像> <路径> <本地文件> [--dense]` | 导出文件。**稀疏文件默认保留空洞**（2 GiB 逻辑大小可能只占几 KiB 磁盘）；目标盘不支持空洞时加 `--dense` 写成实心 |
+| `mxfs cat <镜像> <路径> [--limit 10M] [--force]` | 输出到 stdout，可直接接管道。超过 1 GiB 默认拒绝并提示 `--limit`/`get`，确认要全打加 `--force`；`--limit` 只读前 N 字节 |
 | `mxfs mkdir <镜像> <路径> [-p]` | 建目录，`-p` 递归创建 |
 | `mxfs rm <镜像> <路径> [-r]` | 删除；目录必须带 `-r`（空目录也一样），根目录拒绝删除 |
 | `mxfs cp <镜像> <源> <目标> [-r]` | 复制；**数据块共享**（reflink 式，300 KB 文件只多占 8 KiB 元数据）；目录要 `-r`；目标必须不存在 |

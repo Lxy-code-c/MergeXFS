@@ -27,9 +27,9 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs info <镜像>
   mxfs ls   <镜像> [路径] [-l]
   mxfs stat <镜像> <路径>
-  mxfs cat  <镜像> <路径>
+  mxfs cat  <镜像> <路径> [--limit 10M] [--force]
   mxfs put  <镜像> <本地文件> <目标路径>
-  mxfs get  <镜像> <路径> <本地文件>
+  mxfs get  <镜像> <路径> <本地文件> [--dense]
   mxfs mkdir <镜像> <路径> [-p]
   mxfs rm   <镜像> <路径> [-r]
   mxfs cp   <镜像> <源> <目标> [-r]     # 复制（数据块共享，几乎不占空间）
@@ -41,7 +41,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs truncate <镜像> <路径> <新大小>   # 截断/扩展（扩展部分是稀疏空洞）
   mxfs xattr-set <镜像> <路径> <属性名> <值> | --from <本地文件>
   mxfs xattr-get <镜像> <路径> <属性名> [--to 本地文件]
-  mxfs extents <镜像> <路径>            # 打印数据块映射（诊断用）
+  mxfs extents <镜像> <路径> [--all]    # 打印数据块映射（诊断用）
   mxfs df   <镜像>
   mxfs fsck <镜像> [--repair]
   mxfs gc   <镜像>
@@ -559,10 +559,34 @@ func typeName(t uint8) string {
 }
 
 func cmdCat(f *fs.FS, args []string) error {
-	if len(args) < 1 {
-		return fmt.Errorf("用法: mxfs cat <镜像> <路径>")
+	var limit int64 = -1
+	force := false
+	var rest []string
+	for i := 0; i < len(args); i++ {
+		switch {
+		case args[i] == "--limit" && i+1 < len(args):
+			v, err := parseByteSize(args[i+1])
+			if err != nil {
+				return fmt.Errorf("--limit 不对: %w", err)
+			}
+			limit = v
+			i++
+		case strings.HasPrefix(args[i], "--limit="):
+			v, err := parseByteSize(strings.TrimPrefix(args[i], "--limit="))
+			if err != nil {
+				return fmt.Errorf("--limit 不对: %w", err)
+			}
+			limit = v
+		case args[i] == "--force":
+			force = true
+		default:
+			rest = append(rest, args[i])
+		}
 	}
-	p := args[0]
+	if len(rest) < 1 {
+		return fmt.Errorf("用法: mxfs cat <镜像> <路径> [--limit 10M] [--force]")
+	}
+	p := rest[0]
 	// 像 cat 一样跟随符号链接（最多 8 跳，防止环）
 	for i := 0; i < 8; i++ {
 		in, err := f.Stat(p)
@@ -581,11 +605,54 @@ func cmdCat(f *fs.FS, args []string) error {
 		}
 		p = t
 	}
-	out := bufio.NewWriterSize(os.Stdout, 1<<20)
-	if _, err := f.ReadTo(p, out); err != nil {
+	in, err := f.Stat(p)
+	if err != nil {
 		return err
 	}
-	return out.Flush()
+	// 上亿字节往终端冲，多半不是本意：先说清楚有什么选择，别让人对着刷屏干等。
+	if limit < 0 && !force && in.Size > 1<<30 {
+		return fmt.Errorf("文件有 %s，cat 会把这么多字节全打到终端；\n"+
+			"  只想看开头: mxfs cat <镜像> %s --limit 1M\n"+
+			"  要完整取出: mxfs get <镜像> %s 本地文件\n"+
+			"  确实要全打: 加 --force", humanBytes(int64(in.Size)), rest[0], rest[0])
+	}
+	out := bufio.NewWriterSize(os.Stdout, 1<<20)
+	var n int64
+	if limit >= 0 {
+		// 只读前 limit 字节：按偏移读，不碰后面
+		buf := make([]byte, 64<<10)
+		var off int64
+		for off < limit && off < int64(in.Size) {
+			want := int64(len(buf))
+			if rem := limit - off; rem < want {
+				want = rem
+			}
+			m, rerr := f.ReadAtIno(in.Ino, off, buf[:want])
+			if m > 0 {
+				if _, werr := out.Write(buf[:m]); werr != nil {
+					return werr
+				}
+				off += int64(m)
+				n += int64(m)
+			}
+			if rerr != nil || m == 0 {
+				break
+			}
+		}
+	} else {
+		n, err = f.ReadTo(p, out)
+		if err != nil {
+			out.Flush()
+			return err
+		}
+	}
+	if err := out.Flush(); err != nil {
+		return err
+	}
+	if limit >= 0 && n < int64(in.Size) {
+		fmt.Fprintf(os.Stderr, "（只输出了前 %s，文件共 %s）\n", humanBytes(n), humanBytes(int64(in.Size)))
+	}
+	return nil
 }
 
 func cmdPut(f *fs.FS, args []string) error {
@@ -619,22 +686,61 @@ func cmdPut(f *fs.FS, args []string) error {
 }
 
 func cmdGet(f *fs.FS, args []string) error {
-	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs get <镜像> <路径> <本地文件>")
+	dense := false
+	var rest []string
+	for _, a := range args {
+		if a == "--dense" {
+			dense = true
+			continue
+		}
+		rest = append(rest, a)
 	}
-	out, err := os.OpenFile(args[1], os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if len(rest) < 2 {
+		return fmt.Errorf("用法: mxfs get <镜像> <路径> <本地文件> [--dense]")
+	}
+	src := rest[0]
+	in, err := f.Stat(src)
+	if err != nil {
+		return err
+	}
+	if in.IsDir() {
+		return fmt.Errorf("%s 是目录，导出目录请用 mxfs export", src)
+	}
+	if in.IsSymlink() {
+		t, _ := f.Readlink(src)
+		return fmt.Errorf("%s 是符号链接（指向 %s）；要取内容请给实际路径，或先 mxfs cat <镜像> %s", src, t, src)
+	}
+	out, err := os.OpenFile(rest[1], os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
-	n, err := f.ReadTo(args[0], out)
+
+	if dense {
+		// 老行为：空洞补零。目标文件系统不支持空洞（FAT32、某些网络盘）时用它。
+		n, err := f.ReadTo(src, out)
+		if err != nil {
+			return err
+		}
+		if err := out.Sync(); err != nil {
+			return err
+		}
+		fmt.Printf("已导出 %s -> %s (%s，含空洞补零)\n", src, rest[1], humanBytes(n))
+		return nil
+	}
+	size, written, err := f.ReadToSparse(src, out)
 	if err != nil {
 		return err
 	}
 	if err := out.Sync(); err != nil {
 		return err
 	}
-	fmt.Printf("已导出 %s -> %s (%s)\n", args[0], args[1], humanBytes(n))
+	if written == size {
+		fmt.Printf("已导出 %s -> %s (%s)\n", src, rest[1], humanBytes(size))
+	} else {
+		fmt.Printf("已导出 %s -> %s（逻辑 %s，实际写入 %s，空洞 %s 未占空间）\n",
+			src, rest[1], humanBytes(size), humanBytes(written), humanBytes(size-written))
+	}
 	return nil
 }
 
@@ -681,24 +787,8 @@ func cmdRm(f *fs.FS, args []string) error {
 	}
 	// 带 -r 时先判断类型：文件直接删，目录才需要先深后浅地遍历，
 	// 否则"rm -r 一个文件"会因为 ListTree 报"不是目录"而失败。
-	in, err := f.Stat(rest[0])
-	if err != nil {
-		return err
-	}
-	if !in.IsDir() {
-		return f.Remove(rest[0])
-	}
-	paths, err := f.ListTree(rest[0])
-	if err != nil {
-		return err
-	}
-	sort.Slice(paths, func(i, j int) bool { return len(paths[i]) > len(paths[j]) })
-	for _, p := range paths {
-		if err := f.Remove(p); err != nil && err != fs.ErrNotFound {
-			return err
-		}
-	}
-	return f.Remove(rest[0])
+	// 交给 fs.RemoveAll：边删边判类型，不受 ListTree 的 32 层截断影响
+	return f.RemoveAll(rest[0])
 }
 
 func cmdJournal(f *fs.FS) error {
@@ -878,26 +968,55 @@ func cmdXattrGet(f *fs.FS, args []string) error {
 
 func cmdExtents(f *fs.FS, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("用法: mxfs extents <镜像> <路径>")
+		return fmt.Errorf("用法: mxfs extents <镜像> <路径> [--all]")
 	}
-	in, err := f.Stat(args[0])
+	all := false
+	var rest []string
+	for _, a := range args {
+		if a == "--all" {
+			all = true
+			continue
+		}
+		rest = append(rest, a)
+	}
+	in, err := f.Stat(rest[0])
 	if err != nil {
 		return err
 	}
+	if in.IsDir() {
+		return fmt.Errorf("%s 是目录，extents 只看文件", rest[0])
+	}
+	chunks, err := f.ExtentsOf(in.Ino)
+	if err != nil {
+		return err
+	}
+	total := (in.Size + fs.ChunkSize - 1) / fs.ChunkSize
 	tx := f.BeginRead()
 	defer tx.Abort()
-	n := (in.Size + 4047) / 4048
-	for i := uint64(0); i < n; i++ {
-		e, ok, err := tx.ExtentAt(in.Ino, i)
+	shown := 0
+	for _, c := range chunks {
+		// 默认只列前 200 条，再加 --all 全列；数字大了刷屏没人看
+		if !all && shown >= 200 {
+			fmt.Printf("  …还有 %d 个有数据的 chunk（加 --all 全列）\n", len(chunks)-shown)
+			break
+		}
+		e, ok, err := tx.ExtentAt(in.Ino, c)
 		if err != nil {
 			return err
 		}
-		if !ok {
-			fmt.Printf("  chunk %-6d 空洞\n", i)
-			continue
+		if ok {
+			fmt.Printf("  chunk %-8d 物理块 %d(副本%d) 压缩=%d 原始=%d 存储=%d\n", c, e.Phys[0], e.Nrep, e.Comp, e.RawLen, e.StoredLen)
+			shown++
 		}
-		fmt.Printf("  chunk %-6d 物理块 %d(副本%d) 压缩=%d 原始=%d 存储=%d\n", i, e.Phys[0], e.Nrep, e.Comp, e.RawLen, e.StoredLen)
 	}
+	// 空洞按区间汇总：稀疏文件上这比逐块打印有用得多
+	if len(chunks) == 0 {
+		fmt.Printf("  全部 %d 个 chunk 都是空洞（文件 %s）\n", total, humanBytes(int64(in.Size)))
+		return nil
+	}
+	holes := int64(total) - int64(len(chunks))
+	fmt.Printf("  合计: chunk %d 个，其中有数据 %d、空洞 %d（逻辑大小 %s）\n",
+		total, len(chunks), holes, humanBytes(int64(in.Size)))
 	return nil
 }
 
@@ -1096,6 +1215,11 @@ func cmdExport(f *fs.FS, args []string) error {
 		}
 	}
 	renamed, reserved, xattrItems := 0, 0, 0
+	sparseSaved := int64(0)
+	// 硬链接：镜像里同 inode 的多个名字，导出后用 os.Link 重新连起来，
+	// 而不是写出几份内容一模一样的独立文件。
+	inodeFirst := map[uint64]string{}
+	linkedOut := 0
 	var walk func(path, local string) error
 	walk = func(path, local string) error {
 		if err := os.MkdirAll(local, 0o755); err != nil {
@@ -1176,14 +1300,29 @@ func cmdExport(f *fs.FS, args []string) error {
 					fmt.Fprintf(os.Stderr, "警告: 创建符号链接失败 %s: %v\n", lp, err)
 				}
 			default:
-				out, err := os.OpenFile(lp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.FileMode(in.Mode&0o777))
+				if in.Nlink > 1 {
+					if first, seen := inodeFirst[in.Ino]; seen {
+						os.Remove(lp)
+						if err := os.Link(first, lp); err == nil {
+							linkedOut++
+							continue
+						}
+					} else {
+						inodeFirst[in.Ino] = lp
+					}
+				}
+				// 用 O_RDWR 而不是 O_WRONLY：稀疏导出要能 Truncate 撑长度
+				out, err := os.OpenFile(lp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, os.FileMode(in.Mode&0o777))
 				if err != nil {
 					return err
 				}
-				if _, err := f.ReadTo(fp, out); err != nil {
+				// 稀疏导出：稀疏文件（空洞占大头）不会把目标盘写满
+				size, written, err := f.ReadToSparse(fp, out)
+				if err != nil {
 					out.Close()
 					return err
 				}
+				sparseSaved += size - written
 				if err := out.Close(); err != nil {
 					return err
 				}
@@ -1210,6 +1349,12 @@ func cmdExport(f *fs.FS, args []string) error {
 	}
 	if renamed > 0 {
 		fmt.Printf("已避让 %d 个大小写冲突的名字（加 ~2 后缀），文件名保持不变的那份优先\n", renamed)
+	}
+	if linkedOut > 0 {
+		fmt.Printf("已重建 %d 个硬链接（同一份数据，不重复占空间）\n", linkedOut)
+	}
+	if sparseSaved > 0 {
+		fmt.Printf("空洞已保留: %s 没有实际写入目标盘（稀疏文件导出不撑爆磁盘）\n", humanBytes(sparseSaved))
 	}
 	if xattrItems > 0 {
 		if withXattrs {
@@ -1242,7 +1387,19 @@ func cmdImport(f *fs.FS, args []string) error {
 		return fmt.Errorf("用法: mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]")
 	}
 	src, dst := rest[0], rest[1]
+	if st, err := os.Stat(src); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("源目录不存在: %s", src)
+		}
+		return fmt.Errorf("读取源目录 %s: %w", src, err)
+	} else if !st.IsDir() {
+		return fmt.Errorf("%s 不是目录（导入单个文件请用 mxfs put）", src)
+	}
 	count, bytesTotal, junk := 0, int64(0), 0
+	// 硬链接映射：同一个 (dev, ino) 第二次出现时建链接，而不是再存一份内容。
+	// 以前直接当普通文件读，一个 nlink=3 的文件会在卷里变成三份独立数据。
+	links := map[[2]uint64]string{}
+	linkedIn := 0
 	cur := ""
 	err := filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -1275,6 +1432,21 @@ func cmdImport(f *fs.FS, args []string) error {
 				return err
 			}
 			return f.Symlink(link, target)
+		}
+		if dev, ino, nlink, ok := fileID(info); ok && nlink > 1 {
+			k := [2]uint64{dev, ino}
+			if first, seen := links[k]; seen {
+				if err := f.Link(first, target); err == nil {
+					if perm := info.Mode().Perm(); perm != 0 {
+						f.Chmod(target, uint32(perm))
+					}
+					linkedIn++
+					return nil
+				}
+				// 建链接失败就退回复制，绝不丢文件
+			} else {
+				links[k] = target
+			}
 		}
 		fh, err := os.Open(p)
 		if err != nil {
@@ -1350,6 +1522,9 @@ func cmdImport(f *fs.FS, args []string) error {
 		})
 	}
 	fmt.Printf("已导入 %d 个文件 (%s) 到 %s\n", count, humanBytes(bytesTotal), dst)
+	if linkedIn > 0 {
+		fmt.Printf("已按硬链接重建 %d 个（同一份数据只有一个副本，改了内容两处都变）\n", linkedIn)
+	}
 	if restored > 0 || failed > 0 {
 		fmt.Printf("已贴回 %d 条扩展属性", restored)
 		if failed > 0 {

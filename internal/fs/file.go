@@ -62,6 +62,28 @@ func (fs *FS) replicas() int {
 }
 
 // getExtent 读取某块的描述符。
+// ExtentsOf 返回这个 inode 真正有数据的 chunk 下标（升序）。
+// 稀疏文件可能有几十亿个 chunk，逐个 getExtent 探测是 O(文件大小/4KiB) 次查找，
+// 1 TiB 稀疏文件要 2.7 亿次——导出会等上十几秒。这里直接按 key 区间扫一遍。
+func (fs *FS) ExtentsOf(ino uint64) ([]uint64, error) {
+	var out []uint64
+	hi := btreeExtentKey(ino+1, 0)
+	err := fs.tree.Scan(btreeExtentKey(ino, 0), &hi, func(k btree.Key, v []byte) bool {
+		if k.Type() != btree.TExtent {
+			return false
+		}
+		if k.Ino() != ino {
+			return false
+		}
+		out = append(out, k.Arg())
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (tx *Txn) getExtent(ino, chunk uint64) (*extent, bool, error) {
 	v, ok, err := tx.fs.tree.Get(btreeExtentKey(ino, chunk))
 	if err != nil || !ok {

@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"sort"
+	"strings"
 
 	"mergexfs/internal/btree"
 )
@@ -109,7 +110,7 @@ func (fs *FS) DeleteSnapshot(id uint64) error {
 	if _, ok, err := fs.tree.Get(btreeSnapKey(id)); err != nil {
 		return err
 	} else if !ok {
-		return fmt.Errorf("%w: 快照 %d", ErrNotFound, id)
+		return fmt.Errorf("快照 #%d 不存在（用 mxfs snap <镜像> list 看现有编号）", id)
 	}
 	if _, err := fs.tree.Delete(btreeSnapKey(id)); err != nil {
 		return err
@@ -136,7 +137,14 @@ func (fs *FS) Rollback(id uint64) error {
 		}
 	}
 	if target == nil {
-		return fmt.Errorf("%w: 快照 %d", ErrNotFound, id)
+		var ids []string
+		for _, s := range snaps {
+			ids = append(ids, fmt.Sprintf("#%d %s", s.ID, s.Name))
+		}
+		if len(ids) == 0 {
+			return fmt.Errorf("快照 #%d 不存在（这个卷还没有任何快照，用 mxfs snap <镜像> create 名称 建一个）", id)
+		}
+		return fmt.Errorf("快照 #%d 不存在；现有快照: %s", id, strings.Join(ids, "、"))
 	}
 	if err := fs.tree.SetRoot(target.Root); err != nil {
 		return err

@@ -1075,6 +1075,135 @@ def _():
     mx("fsck", p)
 
 
+@case("ux", "稀疏文件：get 保留空洞不撑爆磁盘，cat 拦住超大输出")
+def _():
+    p = img("sparse.mxfs")
+    mx("put", p, wf("sparse.bin", b"head"), "/sp")
+    mx("truncate", p, "/sp", str(2 << 30))  # 2 GiB 逻辑大小，实际 4 字节数据
+    out = os.path.join(WORK, "sp-out.bin")
+    msg = mx("get", p, "/sp", out).stdout.decode()
+    st = os.stat(out)
+    assert st.st_size == 2 << 30, f"逻辑大小不对: {st.st_size}"
+    # st_blocks 以 512 字节为单位；真稀疏应当远小于逻辑大小
+    if hasattr(st, "st_blocks") and st.st_blocks:
+        used = st.st_blocks * 512
+        assert used < 4 << 20, f"空洞被写成了真数据: {used} 字节"
+    assert "空洞" in msg, msg
+    q = mx("cat", p, "/sp", ok=False)  # 2 GiB 直接打终端：必须拦住并给替代方案
+    assert "--limit" in q.stderr.decode(), "cat 超大文件要给 --limit 提示"
+    assert "get" in q.stderr.decode(), "还要提示可以导出到磁盘"
+    n = mx("cat", p, "/sp", "--limit", "4").stdout
+    assert n == b"head", n
+    exp = os.path.join(WORK, "sp-exp")
+    mx("export", p, exp)
+    assert os.stat(os.path.join(exp, "sp")).st_size == 2 << 30
+
+
+@case("misc", "深目录与遍历上限：40 层目录 rm -r 必须删干净")
+def _():
+    p = img("deep.mxfs")
+    deep = "/" + "/".join(f"d{i}" for i in range(1, 41))
+    mx("mkdir", p, deep, "-p")
+    mx("put", p, wf("deep.bin", b"x"), deep + "/leaf.txt")
+    mx("rm", p, "/d1", "-r")
+    left = mx("ls", p, "/").stdout.decode().strip()
+    assert left == "", f"根目录还剩: {left!r}"
+    mx("fsck", p)
+
+
+@case("dav", "集合语义：递归删目录、COPY Depth 0、不许搬进自己、条件请求")
+def _():
+    p = img("dav5.mxfs")
+    srv = dav(p)
+    try:
+        srv.req("MKCOL", "/dir")
+        srv.req("PUT", "/dir/a.txt", body=b"a")
+        srv.req("MKCOL", "/dir/sub")
+        srv.req("PUT", "/dir/sub/b.txt", body=b"b")
+        st, _, _ = srv.req("DELETE", "/dir")  # 非空目录：必须递归删
+        assert st == 204, f"删非空目录应当 204（递归），实际 {st}"
+        st, _, _ = srv.req("GET", "/dir/a.txt")
+        assert st == 404, st
+        srv.req("MKCOL", "/c1")
+        srv.req("PUT", "/c1/x", body=b"x")
+        st, _, _ = srv.req("COPY", "/c1", headers={"Destination": "/c2", "Depth": "0"})
+        assert st == 201, f"Depth 0 复制目录应当 201，实际 {st}"
+        st, _, _ = srv.req("PROPFIND", "/c2", headers={"Depth": "1"})
+        body = srv.req("PROPFIND", "/c2", headers={"Depth": "1"})[1]
+        assert b"x</D:href>" not in body, "Depth 0 不该复制子项"
+        st, _, _ = srv.req("MOVE", "/c1", headers={"Destination": "/c1/inner"})
+        assert st == 409, f"搬进自己应当 409，实际 {st}"
+        st, _, _ = srv.req("PUT", "/c1", body=b"y")
+        assert st == 405, f"PUT 到目录应当 405，实际 {st}"
+        st, _, _ = srv.req("PUT", "/c1/x", body=b"z", headers={"If-None-Match": "*"})
+        assert st == 412, f"If-None-Match: * 撞已有文件应当 412，实际 {st}"
+        st, _, _ = srv.req("PROPFIND", "/", headers={"Depth": "infinity"})
+        assert st == 207 and b"c2/" in srv.req("PROPFIND", "/", headers={"Depth": "infinity"})[1]
+    finally:
+        srv.close()
+    mx("fsck", p)
+
+
+@case("misc", "损坏镜像不崩：随机改字节/截断后所有命令都给错误而不是 panic")
+def _():
+    good = img("fuzz.mxfs")
+    mx("put", good, wf("fuzz.bin", b"hello" * 1000), "/a")
+    mx("mkdir", good, "/d")
+    raw = open(good, "rb").read()
+    random.seed(1234)
+    for i in range(24):
+        data = bytearray(raw)
+        mode = i % 3
+        if mode == 0:  # 随机位翻转
+            off = random.randrange(len(data))
+            data[off] ^= 1 << random.randrange(8)
+        elif mode == 1:  # 随机砍掉尾巴
+            data = data[: random.randrange(1, len(data))]
+        else:  # 一大段清零
+            off = random.randrange(len(data) - 4096)
+            data[off:off + 4096] = b"\x00" * 4096
+        p = os.path.join(WORK, f"fuzz{i}.mxfs")
+        with open(p, "wb") as f:
+            f.write(data)
+        for args in (["ls", p, "/"], ["fsck", p], ["df", p], ["cat", p, "/a"], ["info", p]):
+            r = subprocess.run([BIN, *args], capture_output=True, timeout=60, cwd=WORK)
+            err = r.stderr.decode(errors="replace")
+            assert "panic:" not in err and "goroutine " not in err, f"{args} panic 了: {err[:400]}"
+            assert r.returncode in (0, 1), f"{args} 退出码 {r.returncode}"
+            if r.returncode == 1:
+                assert err.strip(), f"{args} 失败了却没有错误信息"
+
+
+@case("misc", "硬链接与零填充往返：nlink 保持 2、1 GiB 零文件导入只占几 MiB、导出仍是稀疏")
+def _():
+    src = os.path.join(WORK, "hl-src")
+    os.makedirs(os.path.join(src, "sub"), exist_ok=True)
+    payload = b"same-bytes" * 100
+    with open(os.path.join(src, "sub", "orig.txt"), "wb") as f:
+        f.write(payload)
+    os.link(os.path.join(src, "sub", "orig.txt"), os.path.join(src, "hard.txt"))
+    # 1 GiB 逻辑零文件：导入后卷里不该真的占 1 GiB
+    with open(os.path.join(src, "zeros.img"), "wb") as f:
+        f.truncate(1 << 30)
+    p = img("hl.mxfs", size="256M")
+    mx("import", p, src, "/")
+    used = mx("df", p).stdout.decode()
+    # 用了超过 64 MiB 就说明零块被实打实写进去了
+    import re
+    pct = re.search(r"([\d.]+)%", used)
+    assert pct, used
+    assert float(pct.group(1)) < 30, f"1 GiB 零文件把卷占到 {pct.group(1)}%：零块没留成空洞"
+    out = os.path.join(WORK, "hl-out")
+    mx("export", p, out)
+    a = os.stat(os.path.join(out, "sub", "orig.txt"))
+    b = os.stat(os.path.join(out, "hard.txt"))
+    assert a.st_ino == b.st_ino and a.st_nlink == 2, f"硬链接没重建: ino {a.st_ino}/{b.st_ino} nlink {a.st_nlink}"
+    z = os.stat(os.path.join(out, "zeros.img"))
+    assert z.st_size == 1 << 30, z.st_size
+    assert z.st_blocks * 512 < 8 << 20, f"导出又写实了: {z.st_blocks * 512} 字节"
+    mx("fsck", p)
+
+
 GROUPS = set(sys.argv[1:])
 
 
@@ -1102,3 +1231,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

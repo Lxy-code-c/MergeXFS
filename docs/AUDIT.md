@@ -12,7 +12,7 @@
 | `tests/crash.sh` | 真实 kill -9：重开后内容只能是旧的或完整的新内容，fsck 必须健康 |
 | `go test ./...` | 引擎内部不变量（B+ 树对拍、CoW、GC、掉电重放……） |
 
-## 66 项检查覆盖什么
+## 71 项检查覆盖什么
 
 | 组 | 项数 | 典型断言 |
 |---|---|---|
@@ -58,6 +58,15 @@
 - **--casefold 卷**：`/Docs/README` 能用 `/docs/readme` 读到；`mkdir /docs/ReadMe` 要拒掉并指出已有 `README`；macOS 的 NFD 写法（`cafe` + U+0301）与 NFC 写法是同一个名字，目录里绝不能出现第二份；`fsck` 通过
 - **--xattrs/--times 往返**：300 KiB 属性 + 权限 640 经"导出成普通目录 → 导入新卷"后逐字节一致；默认导出不写 `.mxfs-meta.json`；该文件永远不会被当成用户文件导进镜像
 
+## v0.1.11 新增的检查（稀疏、集合语义、深目录、损坏输入）
+
+- **稀疏文件**：2 GiB 逻辑大小只写 4 字节的数据，`get` 导出后逻辑大小正确、实际占用 < 4 MiB（`st_blocks` 校验），`export` 同理，输出里报告"空洞已保留"
+- **cat 保护**：对 2 GiB 文件直接 `cat` 会拒绝并给出 `--limit` / `get` 两条路；`--limit 4` 只输出 4 字节
+- **深目录**：40 层嵌套目录 `rm -r` 必须删干净（旧代码在 32 层截断会留残骸）
+- **WebDAV 集合语义**：非空目录 `DELETE` 递归删、`COPY Depth: 0` 只建空目录、搬进自己 `409`、`PUT` 到目录 `405`、`If-None-Match: *` 撞已有 `412`、`Depth: infinity` 能列出嵌套
+- **硬链接与零填充往返**：本地 hardlink 导入后镜像里 nlink=2、导出后 inode 相同；1 GiB 全零文件导入只占卷 <30%，导出后 `st_blocks` < 8 MiB（仍是稀疏）
+- **损坏镜像不崩**：24 个随机改字节/截断/清零的镜像 × 5 条命令（ls/fsck/df/cat/info）全部给出错误而**没有一次 panic**
+
 ## v0.1.10 新增的检查（WebDAV + 属性条数）
 
 - **WebDAV 基本读写**：`PUT` 新建 201 / 覆盖 204、`GET` 内容一致、`Range` 断点续传 206、目录 `href` 带尾斜杠、`MKCOL` 撞名 405、不存在 404、目录 `GET` 405
@@ -91,7 +100,7 @@
 ## 怎么用
 
 ```bash
-make audit              # 全部 66 项
+make audit              # 全部 71 项
 python3 tests/audit.py mkfs cp   # 只跑某几组，改代码时快速回归
 ```
 

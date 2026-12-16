@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -186,6 +185,8 @@ func statusOf(err error) int {
 	// 必须用 errors.Is：fs 抛出的错误经常是"包了一层说明"的
 	// （例如折叠卷撞名是 ErrExists + 已有名字提示），直接 == 会掉进 500。
 	switch {
+	case strings.Contains(err.Error(), "符号链接跳转次数过多"):
+		return 508 // Loop Detected：镜像里的链接成环，别报成 500
 	case errors.Is(err, mxfs.ErrNotFound):
 		return http.StatusNotFound
 	case errors.Is(err, mxfs.ErrExists):
@@ -296,24 +297,39 @@ func (s *davServer) propfind(w http.ResponseWriter, r *http.Request, p string) {
 	b.WriteString(`<D:multistatus xmlns:D="DAV:">`)
 	b.WriteString(s.responseXML(p, in, href))
 	if in.Type() == mxfs.TypeDir && depth != "0" {
-		ents, err := s.vfs.List(p)
-		if err != nil {
-			s.fail(w, err, "列出 "+p)
-			return
-		}
-		prefix := strings.TrimSuffix(href, "/")
-		for _, e := range ents {
-			cp := path.Join(p, e.Name)
-			cin, err := s.vfs.Stat(cp)
+		// Depth: infinity 也支持（有些客户端一次要整棵树），但封顶 20000 条：
+		// 否则一个几十万文件的卷被 PROPFIND 一次就够服务器缓半天。
+		limit := 20000
+		var walk func(dir, hrefBase string, level int)
+		walk = func(dir, hrefBase string, level int) {
+			if limit <= 0 || level > 32 {
+				return
+			}
+			ents, err := s.vfs.List(dir)
 			if err != nil {
-				continue // 列目录期间被删掉的项跳过，别让整次 PROPFIND 失败
+				return
 			}
-			ch := prefix + "/" + urlEscape(e.Name)
-			if cin.Type() == mxfs.TypeDir {
-				ch += "/"
+			for _, e := range ents {
+				if limit <= 0 {
+					return
+				}
+				cp := path.Join(dir, e.Name)
+				cin, err := s.vfs.Stat(cp)
+				if err != nil {
+					continue // 列目录期间被删掉的项跳过，别让整次 PROPFIND 失败
+				}
+				ch := hrefBase + "/" + urlEscape(e.Name)
+				if cin.Type() == mxfs.TypeDir {
+					ch += "/"
+				}
+				b.WriteString(s.responseXML(cp, cin, ch))
+				limit--
+				if cin.Type() == mxfs.TypeDir && depth == "infinity" {
+					walk(cp, strings.TrimSuffix(ch, "/"), level+1)
+				}
 			}
-			b.WriteString(s.responseXML(cp, cin, ch))
 		}
+		walk(p, strings.TrimSuffix(href, "/"), 0)
 	}
 	b.WriteString("</D:multistatus>")
 	w.Header().Set("Content-Type", `application/xml; charset="utf-8"`)
@@ -356,8 +372,31 @@ func urlEscape(name string) string {
 
 // ---- GET / PUT ----
 
+// followSymlink 解开符号链接（最多 8 跳，防环）。目标不存在时报 404 而不是 500。
+func (s *davServer) followSymlink(p string) (string, *mxfs.Inode, error) {
+	cur := p
+	for i := 0; i < 8; i++ {
+		in, err := s.vfs.Stat(cur)
+		if err != nil {
+			return cur, nil, err
+		}
+		if in.Type() != mxfs.TypeSymlink {
+			return cur, in, nil
+		}
+		t, err := s.vfs.Readlink(cur)
+		if err != nil {
+			return cur, nil, err
+		}
+		if !strings.HasPrefix(t, "/") {
+			t = path.Join(path.Dir(cur), t)
+		}
+		cur = t
+	}
+	return cur, nil, fmt.Errorf("符号链接跳转次数过多: %s", p)
+}
+
 func (s *davServer) get(w http.ResponseWriter, r *http.Request, p string) {
-	in, err := s.vfs.Stat(p)
+	_, in, err := s.followSymlink(p)
 	if err != nil {
 		s.fail(w, err, "读取 "+p)
 		return
@@ -366,14 +405,24 @@ func (s *davServer) get(w http.ResponseWriter, r *http.Request, p string) {
 		http.Error(w, p+" 是目录", http.StatusMethodNotAllowed)
 		return
 	}
-	data, err := s.vfs.ReadAll(p)
-	if err != nil {
-		s.fail(w, err, "读取 "+p)
+	tag := etagOf(in)
+	// 条件请求：客户端拿 ETag 做缓存/乐观并发，不实现的话 Finder 会反复整文件重传
+	if inm := r.Header.Get("If-None-Match"); inm != "" {
+		if inm == "*" || strings.Contains(inm, tag) {
+			w.Header().Set("ETag", tag)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+	}
+	if im := r.Header.Get("If-Match"); im != "" && im != "*" && !strings.Contains(im, tag) {
+		http.Error(w, "ETag 不匹配（文件已被别人改过）", http.StatusPreconditionFailed)
 		return
 	}
-	w.Header().Set("ETag", fmt.Sprintf(`"%x-%x-%x"`, in.Ino, in.Size, in.Mtime))
+	w.Header().Set("ETag", tag)
 	w.Header().Set("Content-Type", contentTypeOf(p))
-	http.ServeContent(w, r, path.Base(p), time.Unix(0, in.Mtime), bytes.NewReader(data))
+	// 流式 + Range：ServeContent 只要一个 ReadSeeker，这里按偏移读 inode，
+	// 不把整个文件装进内存（8 MiB 还行，4 GiB 就不行了）。
+	http.ServeContent(w, r, path.Base(p), time.Unix(0, in.Mtime), &davFile{vfs: s.vfs, ino: in.Ino, size: int64(in.Size)})
 }
 
 func (s *davServer) put(w http.ResponseWriter, r *http.Request, p string) {
@@ -385,16 +434,27 @@ func (s *davServer) put(w http.ResponseWriter, r *http.Request, p string) {
 		http.Error(w, "不能覆盖根目录", http.StatusConflict)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<32))
-	if err != nil {
-		http.Error(w, "读取请求体失败: "+err.Error(), http.StatusBadRequest)
+	existed := true
+	var oldTag string
+	if in, err := s.vfs.Stat(p); err != nil {
+		existed = false
+	} else if in.Type() == mxfs.TypeDir {
+		http.Error(w, p+" 是目录，不能当文件写", http.StatusMethodNotAllowed)
+		return
+	} else {
+		oldTag = etagOf(in)
+	}
+	if im := r.Header.Get("If-Match"); im != "" && im != "*" && oldTag != "" && !strings.Contains(im, oldTag) {
+		http.Error(w, "ETag 不匹配（文件已被别人改过）", http.StatusPreconditionFailed)
 		return
 	}
-	existed := true
-	if _, err := s.vfs.Stat(p); err != nil {
-		existed = false
+	if inm := r.Header.Get("If-None-Match"); inm == "*" && existed {
+		// "只有不存在时才创建"：这是客户端安全新建的方式
+		http.Error(w, "目标已存在（If-None-Match: *）", http.StatusPreconditionFailed)
+		return
 	}
-	if err := s.vfs.WriteFile(p, body); err != nil {
+	// 流式落盘：请求体再大也只占一个 chunk 的缓冲
+	if _, err := s.vfs.WriteFrom(p, r.Body); err != nil {
 		s.fail(w, err, "写入 "+p)
 		return
 	}
@@ -418,7 +478,9 @@ func (s *davServer) del(w http.ResponseWriter, p string) {
 		http.Error(w, "不能删除根目录", http.StatusForbidden)
 		return
 	}
-	if err := s.vfs.Remove(p); err != nil {
+	// RFC 4918：对集合的 DELETE 语义上等价于 Depth: infinity，必须连同内容一起删，
+	// 否则 Finder/Explorer 删个非空文件夹就报错——这是最容易被当成"这盘坏了"的地方。
+	if err := s.vfs.RemoveAll(p); err != nil {
 		s.fail(w, err, "删除 "+p)
 		return
 	}
@@ -461,6 +523,12 @@ func (s *davServer) copyMove(w http.ResponseWriter, r *http.Request, p string) {
 		http.Error(w, "Destination 非法", http.StatusBadRequest)
 		return
 	}
+	sp, _ := cleanPath(p)
+	if strings.HasPrefix(dst+"/", sp+"/") {
+		// 把目录搬进/复制到自己的子孙里：Rename/Copy 做不成，也不是客户端的本意
+		http.Error(w, "目标在源目录内部，拒绝", http.StatusConflict)
+		return
+	}
 	overwrite := strings.EqualFold(r.Header.Get("Overwrite"), "T")
 	_, statErr := s.vfs.Stat(dst)
 	existed := statErr == nil
@@ -477,6 +545,10 @@ func (s *davServer) copyMove(w http.ResponseWriter, r *http.Request, p string) {
 	var err error
 	if r.Method == "MOVE" {
 		err = s.vfs.Rename(p, dst)
+	} else if sin, serr := s.vfs.Stat(p); serr == nil && sin.Type() == mxfs.TypeDir && r.Header.Get("Depth") == "0" {
+		// Depth: 0 是"只复制集合本身、不要内容"（客户端用它建空目录），
+		// 不是"拒绝复制目录"—— fs.Copy 的 recursive=false 恰好是后者，所以单独走 Mkdir
+		err = s.vfs.Mkdir(dst, sin.Mode&0o777)
 	} else {
 		err = s.vfs.Copy(p, dst, true)
 	}
@@ -525,4 +597,49 @@ func (s *davServer) proppatch(w http.ResponseWriter, r *http.Request, p string) 
 	w.Header().Set("Content-Type", `application/xml; charset="utf-8"`)
 	w.WriteHeader(http.StatusMultiStatus)
 	io.WriteString(w, body)
+}
+
+// davFile 把 inode 包成 io.ReadSeeker，供 http.ServeContent 做 Range 与流式发送。
+type davFile struct {
+	vfs  *mxfs.FS
+	ino  uint64
+	size int64
+	off  int64
+}
+
+func (f *davFile) Read(p []byte) (int, error) {
+	if f.off >= f.size {
+		return 0, io.EOF
+	}
+	if rem := f.size - f.off; int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := f.vfs.ReadAtIno(f.ino, f.off, p)
+	if n > 0 {
+		f.off += int64(n)
+	}
+	if err != nil && err != io.EOF {
+		return n, err
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return n, nil
+}
+
+func (f *davFile) Seek(off int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekStart:
+		f.off = off
+	case io.SeekCurrent:
+		f.off += off
+	case io.SeekEnd:
+		f.off = f.size + off
+	default:
+		return 0, fmt.Errorf("非法 whence %d", whence)
+	}
+	if f.off < 0 {
+		return 0, fmt.Errorf("偏移为负")
+	}
+	return f.off, nil
 }

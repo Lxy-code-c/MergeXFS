@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"errors"
 	"fmt"
 	"path"
 	"strings"
@@ -163,6 +164,45 @@ func (fs *FS) Remove(path string) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+// RemoveAll 递归删除（目录连同内容）。不跟随符号链接，符号链接本身当文件删。
+// 不像 ListTree 那样在 32 层截断：深层目录也要删干净，否则最后一步 Remove 会报"目录非空"，
+// 用户看到的是"rm -r 删不掉"这种最难解释的现象。
+func (fs *FS) RemoveAll(path string) error {
+	var walk func(p string, depth int) error
+	walk = func(p string, depth int) error {
+		if depth > 512 {
+			return fmt.Errorf("%w: 目录层级过深（>512），可能成环", ErrInvalid)
+		}
+		in, err := fs.Stat(p)
+		if errors.Is(err, ErrNotFound) {
+			return nil // 边删边被别人删掉：幂等
+		}
+		if err != nil {
+			return err
+		}
+		if !in.IsDir() {
+			if err := fs.Remove(p); err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			return nil
+		}
+		ents, err := fs.List(p)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			if err := walk(strings.TrimSuffix(p, "/")+"/"+e.Name, depth+1); err != nil {
+				return err
+			}
+		}
+		if err := fs.Remove(p); err != nil && !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		return nil
+	}
+	return walk(path, 0)
 }
 
 // deleteInode 删除 inode 及其数据/链接内容。
