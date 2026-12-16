@@ -12,7 +12,7 @@
 | `tests/crash.sh` | 真实 kill -9：重开后内容只能是旧的或完整的新内容，fsck 必须健康 |
 | `go test ./...` | 引擎内部不变量（B+ 树对拍、CoW、GC、掉电重放……） |
 
-## 60 项检查覆盖什么
+## 66 项检查覆盖什么
 
 | 组 | 项数 | 典型断言 |
 |---|---|---|
@@ -58,6 +58,15 @@
 - **--casefold 卷**：`/Docs/README` 能用 `/docs/readme` 读到；`mkdir /docs/ReadMe` 要拒掉并指出已有 `README`；macOS 的 NFD 写法（`cafe` + U+0301）与 NFC 写法是同一个名字，目录里绝不能出现第二份；`fsck` 通过
 - **--xattrs/--times 往返**：300 KiB 属性 + 权限 640 经"导出成普通目录 → 导入新卷"后逐字节一致；默认导出不写 `.mxfs-meta.json`；该文件永远不会被当成用户文件导进镜像
 
+## v0.1.10 新增的检查（WebDAV + 属性条数）
+
+- **WebDAV 基本读写**：`PUT` 新建 201 / 覆盖 204、`GET` 内容一致、`Range` 断点续传 206、目录 `href` 带尾斜杠、`MKCOL` 撞名 405、不存在 404、目录 `GET` 405
+- **搬移复制删除**：100 KiB 跨块文件 `MOVE`/`COPY`/`Overwrite: F` 412/`Overwrite: T` 204/`DELETE`；`LOCK`/`UNLOCK`/`PROPPATCH` 有礼貌地返回；拒绝删根目录；挡住 `../` 路径穿越；**停服后用 CLI 看同一个卷，内容一致且 fsck 干净**
+- **认证与只读**：无口令 401、错口令 401、对口令 200；`--ro` 下 `PUT`/`DELETE`/`MKCOL` 全部 403
+- **大文件与并发**：8 MiB 上传下载逐字节比对；4 路并发 PUT 互不串味；停服 fsck 干净
+- **折叠卷 + WebDAV**：Windows 写 `Café.txt`，macOS 用 NFD 写法能打开，全大写也能打开；目录里只出现一次；撞名建目录 405
+- **属性条数不再受 inode 限制**：16 条 700 字节属性全部写入并逐条校验，重开后一致，删 4 条后剩余仍好，`fsck` 干净（单测 `TestManyXattrsSpillAll`）
+
 ## v0.1.9 新增的检查（跨系统口径 + 自洽性）
 
 - **折叠卷全流程**：`mkfs --casefold` 后 `Café`/`café`(NFD)/`CAFÉ` 是同一个文件，目录只留一份；`mkdir` 撞名报"已有 README"；`fsck` 干净
@@ -82,7 +91,7 @@
 ## 怎么用
 
 ```bash
-make audit              # 全部 60 项
+make audit              # 全部 66 项
 python3 tests/audit.py mkfs cp   # 只跑某几组，改代码时快速回归
 ```
 

@@ -8,7 +8,7 @@
 
 **一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容 + 事务日志，Linux / macOS / Windows 同一套格式、同一套实现。**
 
-- 代码量：约 6.3k 行 Go（核心 3 个包），54 个测试用例 + 12 步端到端演练 + 60 项行为审计 + 随机压测 + kill -9 断电演练，零第三方依赖（FUSE 适配层除外）
+- 代码量：约 6.3k 行 Go（核心 3 个包），55 个测试用例 + 12 步端到端演练 + 66 项行为审计 + 随机压测 + kill -9 断电演练，零第三方依赖（FUSE 适配层除外）
 - 实测：顺序写 21–51 MiB/s、顺序读 285–773 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
 - 大文件不吃内存：读写在 CLI 侧是流式的，190 MiB 文件导入时峰值内存 33 MB
 - 崩溃一致性：数据块 → **事务日志** → 超级块，掉电卡在中间也能在下次打开时按日志补齐；用"按写操作前缀重放"对每个掉电点验证，外加 `kill -9` 真实断电演练
@@ -41,7 +41,7 @@ $ mxfs put disk.mxfs 备份.tar /backup/2026.tar
 | 磁盘格式 | 一份带版本号的公开规范（见 `docs/FORMAT.md`） | 任何系统都能实现读者/写者 |
 | 实现 | 纯用户态库 + CLI（`internal/fs`） | 6 个平台交叉编译，零特权即可读写 |
 | 挂载 | 可选 FUSE 适配层（`-tags fuse`） | Linux/macOS 当普通盘用 |
-| 无 FUSE 环境 | `mxfs export` 投影成普通目录 | Windows 无需 WinFsp 也能拿到全部内容 |
+| 无 FUSE 环境 | `mxfs export` 投影成普通目录；`mxfs webdav` 当网络盘 | Windows 无需 WinFsp 也能拿到全部内容；也能直接挂成盘符 |
 
 代价是：内核态性能拿不到（页缓存直通、零拷贝都要绕），换来的是"一份数据，处处可读"。这是有意的取舍，不是能力缺失。
 
@@ -138,7 +138,7 @@ mxfs put vault.mxfs secret.txt /secret.txt
 ```
 没有口令时 `mxfs` 直接拒绝（`文件系统已加密，需要口令`）；口令错误时报"根节点不可读"——因为连元数据都解不开，而不是先解开再看。
 
-### 跨系统取数据的三条路
+### 跨系统取数据的四条路
 
 ```bash
 # 1) 直接命令行读写（Windows 上用 mxfs.exe，完全一样）
@@ -151,8 +151,14 @@ mxfs cp disk.mxfs /big.iso /big-copy.iso
 mxfs export disk.mxfs D:\导出目录
 mxfs import disk.mxfs D:\导入目录 /from-pc
 
-# 4) FUSE 挂载（Linux/macOS，拿到真正的 POSIX 路径）
+# 4) FUSE 挂载（Linux/macOS，拿到真正的 POSIX 路径；需要 -tags fuse 构建）
 mxfs mount disk.mxfs /mnt/mergexfs
+
+# 5) 当网络盘用：真 WebDAV 服务，Windows 资源管理器 / macOS Finder 直接连
+#    不需要 root、不需要 FUSE、不用装驱动
+mxfs webdav disk.mxfs --addr 127.0.0.1:8080 --user me --http-pass 强口令
+#    Windows: 映射网络驱动器 -> http://127.0.0.1:8080/
+#    macOS  : Finder -> 前往 -> 连接服务器 -> http://127.0.0.1:8080/
 ```
 
 ---
@@ -219,7 +225,7 @@ go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密
 ./tests/crash.sh              # 每轮写到一半 kill -9，验证重开/内容/体检三件事
 make crash ROUNDS=30          # 同上，轮数可调
 make stress SEED=3 STEPS=200  # 随机压测：随机 put/cp/cp -r/rm/mv，收尾导出整卷逐字节比对
-make audit                    # 全量行为审计：60 项异常路径 + 坏镜像 + 边界参数，一次报全部问题
+make audit                    # 全量行为审计：66 项异常路径 + 坏镜像 + 边界参数，一次报全部问题
 ./examples/tour.sh            # 五分钟体验脚本（演示 + 讲解）
 ```
 

@@ -12,5 +12,8 @@ func cmdMount(args []string) error {
 	fmt.Println("不挂载也能完整访问卷内容，例如：")
 	fmt.Println("  mxfs export disk.mxfs ./out     # 导出为普通目录")
 	fmt.Println("  mxfs ls disk.mxfs / -l          # 直接浏览")
+	fmt.Println()
+	fmt.Println("想当网络盘用（Windows 资源管理器 / macOS Finder 都能连，不需要 root 和 FUSE）：")
+	fmt.Println("  mxfs webdav disk.mxfs --addr 127.0.0.1:8080")
 	return nil
 }

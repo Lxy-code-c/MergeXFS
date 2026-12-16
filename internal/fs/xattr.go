@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"hash/crc32"
+	"sort"
 
 	"mergexfs/internal/btree"
 )
@@ -167,58 +168,85 @@ func (tx *Txn) setXattrCore(in *Inode, name string, value []byte) error {
 	cand := cloneXattrList(in.Xattrs)
 	var old Xattr
 	hasOld := false
-	replaced := false
 	for i := range cand {
 		if cand[i].Name == name {
 			old, hasOld = cand[i], true
 			cand[i].Value = append([]byte(nil), value...)
-			replaced = true
 			break
 		}
 	}
-	if !replaced {
+	if !hasOld {
 		cand = append(cand, Xattr{Name: name, Value: append([]byte(nil), value...)})
 	}
 	probe := *in
 	probe.Xattrs = cand
-	if len(probe.encode()) <= maxRecordValue {
-		// 放得下就内联：老版本读到的就是真值，兼容性最好
-		if hasOld {
-			if err := tx.deleteXattrBlob(old); err != nil {
-				return err
-			}
-		}
-		in.Xattrs = cand
-		return nil
-	}
-	marker, err := tx.putXattrBlob(name, value)
-	if err != nil {
-		return err
-	}
-	cand = cloneXattrList(in.Xattrs)
-	for i := range cand {
-		if cand[i].Name == name {
-			cand[i].Value = marker
-			replaced = true
-			break
-		}
-	}
-	if !replaced {
-		cand = append(cand, Xattr{Name: name, Value: marker})
-	}
-	probe.Xattrs = cand
 	if len(probe.encode()) > maxRecordValue {
-		// 属性名太多太长，连标记都放不下：把刚写的块收回去
-		_ = tx.deleteXattrBlob(Xattr{Name: name, Value: marker})
-		return fmt.Errorf("扩展属性过多: 该文件已有 %d 条，inode 记录放不下新属性（上限 %s）", len(in.Xattrs), fmtSize(maxRecordValue))
+		// inode 里放不下：把属性按"大的先走"逐条转成外置块，直到整体装得下。
+		// 只把当前这一条外置是不够的——属性条数一多（macOS 的 com.apple.* 一大把、
+		// 备份工具还会塞 user.* 元数据），剩下的内联值依然撑爆 inode。
+		spilled, err := tx.spillUntilFits(&probe, cand)
+		if err != nil {
+			return err
+		}
+		if len(probe.encode()) > maxRecordValue {
+			// 连"名字 + 25 字节标记"都放不下：收回刚写的块，明确报错
+			tx.releaseBlobs(cand, spilled)
+			return fmt.Errorf("扩展属性过多: 该文件已有 %d 条，连外置标记都放不下（上限 %s）", len(cand), fmtSize(maxRecordValue))
+		}
 	}
 	if hasOld {
+		// 旧值如果原来是外置块，现在要么被新值取代、要么已经转成新块，都该回收
 		if err := tx.deleteXattrBlob(old); err != nil {
 			return err
 		}
 	}
 	in.Xattrs = cand
 	return nil
+}
+
+// spillUntilFits 依次把最大的内联值转成外置标记，直到 inode 记录放得下。
+// 返回本次新写出的属性下标，供失败回滚。
+func (tx *Txn) spillUntilFits(probe *Inode, cand []Xattr) ([]int, error) {
+	fits := func() bool {
+		probe.Xattrs = cand
+		return len(probe.encode()) <= maxRecordValue
+	}
+	if fits() {
+		return nil, nil
+	}
+	order := make([]int, 0, len(cand))
+	for i := range cand {
+		order = append(order, i)
+	}
+	sort.SliceStable(order, func(a, b int) bool { return len(cand[order[a]].Value) > len(cand[order[b]].Value) })
+	var spilled []int
+	for _, i := range order {
+		if fits() {
+			break
+		}
+		if _, _, isBlob := parseXattrMarker(cand[i].Name, cand[i].Value); isBlob {
+			continue // 已经是外置标记，再外置没有意义
+		}
+		if len(cand[i].Value) == 0 {
+			continue
+		}
+		marker, err := tx.putXattrBlob(cand[i].Name, cand[i].Value)
+		if err != nil {
+			tx.releaseBlobs(cand, spilled)
+			return nil, err
+		}
+		cand[i].Value = marker
+		spilled = append(spilled, i)
+	}
+	probe.Xattrs = cand
+	return spilled, nil
+}
+
+// releaseBlobs 回收刚写出但最终没用上的外置块。
+func (tx *Txn) releaseBlobs(cand []Xattr, idx []int) {
+	for _, i := range idx {
+		_ = tx.deleteXattrBlob(cand[i])
+	}
 }
 
 func (tx *Txn) removeXattrCore(in *Inode, name string) error {

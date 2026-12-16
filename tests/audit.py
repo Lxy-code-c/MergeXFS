@@ -846,11 +846,240 @@ def _():
     assert "不认识的特性位" in q.stderr.decode(), q.stderr.decode()
 
 
+class dav:
+    """起一个 webdav 服务并说 HTTP 话。只用标准库，不依赖 curl。"""
+
+    def __init__(self, image, *args):
+        import re
+        self.p = subprocess.Popen([BIN, "webdav", image, "--addr", "127.0.0.1:0", *args],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        line = self.p.stdout.readline()
+        m = re.search(r"http://127\.0\.0\.1:(\d+)/", line)
+        assert m, f"webdav 没报出端口: {line!r}"
+        self.port = int(m.group(1))
+
+    def req(self, method, path, body=None, headers=None, auth=None):
+        import base64
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        h = dict(headers or {})
+        if auth:
+            h["Authorization"] = "Basic " + base64.b64encode(auth.encode()).decode()
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data, r
+
+    def close(self):
+        self.p.terminate()
+        try:
+            self.p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+        self.p.stdout.close()
+        self.p.stderr.close()
+
+
+@case("dav", "WebDAV 基本读写：PUT/GET/MKCOL/PROPFIND 都对，目录 href 带尾斜杠")
+def _():
+    p = img("dav.mxfs")
+    srv = dav(p)
+    try:
+        st, _, _ = srv.req("PUT", "/hello.txt", body=b"hello dav")
+        assert st == 201, f"新建 PUT 应当是 201，实际 {st}"
+        st, body, _ = srv.req("GET", "/hello.txt")
+        assert st == 200 and body == b"hello dav", (st, body)
+        st, _, _ = srv.req("PUT", "/hello.txt", body=b"hello dav v2")
+        assert st == 204, f"覆盖 PUT 应当是 204，实际 {st}"
+        st, body, _ = srv.req("GET", "/hello.txt")
+        assert body == b"hello dav v2", body
+        st, _, _ = srv.req("MKCOL", "/docs")
+        assert st == 201, f"MKCOL 应当 201，实际 {st}"
+        st, _, _ = srv.req("MKCOL", "/docs")
+        assert st == 405, f"重复 MKCOL 应当 405，实际 {st}"
+        st, body, _ = srv.req("PUT", "/docs/%E4%B8%AD%E6%96%87%20%E5%90%8D.txt", body=b"utf8 name")
+        assert st == 201, st
+        st, body, _ = srv.req("GET", "/docs/%E4%B8%AD%E6%96%87%20%E5%90%8D.txt")
+        assert body == b"utf8 name", body
+        st, body, _ = srv.req("PROPFIND", "/", headers={"Depth": "1"})
+        assert st == 207, f"PROPFIND 应当 207，实际 {st}"
+        text = body.decode()
+        assert '<D:multistatus xmlns:D="DAV:">' in text, text[:200]
+        assert "<D:href>/docs/</D:href>" in text, "目录 href 必须带尾斜杠"
+        assert "<D:href>/hello.txt</D:href>" in text, text[:400]
+        assert "<D:getcontentlength>12</D:getcontentlength>" in text, "文件长度不对"
+        st, _, _ = srv.req("PROPFIND", "/hello.txt", headers={"Depth": "0"})
+        assert st == 207, st
+        st, _, _ = srv.req("GET", "/nope.txt")
+        assert st == 404, f"不存在的文件应当 404，实际 {st}"
+        st, body, _ = srv.req("GET", "/hello.txt", headers={"Range": "bytes=0-4"})
+        assert st == 206 and body == b"hello", (st, body)
+        st, _, _ = srv.req("GET", "/docs")
+        assert st == 405, f"对目录 GET 应当 405，实际 {st}"
+    finally:
+        srv.close()
+
+
+@case("dav", "WebDAV 搬移/复制/删除 + 与 CLI 视图一致 + fsck 干净")
+def _():
+    p = img("dav2.mxfs")
+    srv = dav(p)
+    try:
+        srv.req("PUT", "/a.bin", body=bytes(range(256)) * 400)  # 100 KiB，跨多个数据块
+        st, _, _ = srv.req("MOVE", "/a.bin", headers={"Destination": f"http://127.0.0.1:{srv.port}/moved.bin"})
+        assert st == 201, f"MOVE 应当 201，实际 {st}"
+        st, _, _ = srv.req("COPY", "/moved.bin", headers={"Destination": "/copy.bin"})
+        assert st == 201, f"COPY 应当 201，实际 {st}"
+        st, _, _ = srv.req("COPY", "/moved.bin",
+                           headers={"Destination": "/copy.bin", "Overwrite": "F"})
+        assert st == 412, f"Overwrite: F 撞车应当 412，实际 {st}"
+        st, _, _ = srv.req("COPY", "/moved.bin", headers={"Destination": "/copy.bin", "Overwrite": "T"})
+        assert st == 204, f"Overwrite: T 应当 204，实际 {st}"
+        st, _, _ = srv.req("DELETE", "/copy.bin")
+        assert st == 204, st
+        st, body, _ = srv.req("GET", "/moved.bin")
+        assert len(body) == 256 * 400 and body[:4] == b"\x00\x01\x02\x03", "跨块文件读回来不对"
+        st, _, _ = srv.req("LOCK", "/moved.bin", body=b"<?xml version='1.0'?><D:lockinfo xmlns:D='DAV:'/>")
+        assert st == 200, f"LOCK 应当 200，实际 {st}"
+        st, _, _ = srv.req("UNLOCK", "/moved.bin")
+        assert st == 204, st
+        st, _, _ = srv.req("PROPPATCH", "/moved.bin", body=b"<?xml version='1.0'?><D:propertyupdate xmlns:D='DAV:'/>")
+        assert st == 207, f"PROPPATCH 应当 207（不支持也要有礼貌地拒绝），实际 {st}"
+        st, _, _ = srv.req("DELETE", "/")
+        assert st == 403, f"不许删根目录，实际 {st}"
+        st, _, _ = srv.req("GET", "/../etc/passwd")
+        assert st in (400, 404), f"路径穿越必须挡住，实际 {st}"
+    finally:
+        srv.close()
+    # 服务停了以后用 CLI 看同一个卷：内容必须一致、fsck 干净
+    got = mx("cat", p, "/moved.bin").stdout
+    assert len(got) == 256 * 400, f"CLI 读到 {len(got)} 字节"
+    assert "moved.bin" in mx("ls", p, "/").stdout.decode()
+    mx("fsck", p)
+
+
+@case("dav", "WebDAV 认证与只读：无口令 401，只读卷写入 403")
+def _():
+    p = img("dav3.mxfs")
+    srv = dav(p, "--user", "u", "--http-pass", "pw")
+    try:
+        st, _, _ = srv.req("GET", "/")
+        assert st == 401, f"未认证应当 401，实际 {st}"
+        st, _, _ = srv.req("OPTIONS", "/", auth="u:wrong")
+        assert st == 401, f"错口令应当 401，实际 {st}"
+        st, _, _ = srv.req("OPTIONS", "/", auth="u:pw")
+        assert st == 200, st
+        st, _, _ = srv.req("PUT", "/x.txt", body=b"x", auth="u:pw")
+        assert st == 201, st
+    finally:
+        srv.close()
+    srv = dav(p, "--ro")
+    try:
+        st, _, _ = srv.req("GET", "/x.txt")
+        assert st == 200, f"只读模式要能读，实际 {st}"
+        st, _, _ = srv.req("PUT", "/y.txt", body=b"y")
+        assert st == 403, f"只读模式写入应当 403，实际 {st}"
+        st, _, _ = srv.req("DELETE", "/x.txt")
+        assert st == 403, f"只读模式删除应当 403，实际 {st}"
+        st, _, _ = srv.req("MKCOL", "/d")
+        assert st == 403, f"只读模式建目录应当 403，实际 {st}"
+    finally:
+        srv.close()
+
+
+@case("dav", "折叠卷 + WebDAV：Windows 写进去、macOS 用另一种写法也能打开")
+def _():
+    p = os.path.join(WORK, "dav-cf.mxfs")
+    mx("mkfs", p, "--size", "32M", "--casefold")
+    srv = dav(p)
+    try:
+        st, _, _ = srv.req("PUT", "/Caf%C3%A9.txt", body=b"nfc")
+        assert st == 201, st
+        # macOS 习惯用 NFD：Cafe + U+0301
+        st, body, _ = srv.req("GET", "/cafe%CC%81.txt")
+        assert st == 200 and body == b"nfc", f"NFD 写法打不开: {st}"
+        st, body, _ = srv.req("GET", "/CAF%C3%89.TXT")
+        assert st == 200, f"全大写打不开: {st}"
+        st, body, _ = srv.req("PROPFIND", "/", headers={"Depth": "1"})
+        assert st == 207, st
+        text = body.decode()
+        assert text.count("<D:response>") == 2, f"同一份文件不该列两次: {text.count('<D:response>')}"
+        st, _, _ = srv.req("MKCOL", "/CAF%C3%89.txt")
+        assert st == 405, f"撞名建目录应当 405，实际 {st}"
+    finally:
+        srv.close()
+
+
+@case("ux", "属性条数无上限：16 条 700 字节属性全部可读，fsck 干净")
+def _():
+    p = img("manyx.mxfs")
+    mx("put", p, wf("manyx.bin", b"data"), "/f")
+    vals = {}
+    for i in range(16):
+        name = f"user.k{i:02d}"
+        # 每条都不一样，读回来才能发现"串味"
+        val = "".join(chr(ord("a") + (i + j) % 26) for j in range(700))
+        vals[name] = val
+        mx("xattr-set", p, "/f", name, val)
+    for name, val in vals.items():
+        got = mx("xattr-get", p, "/f", name).stdout.decode()
+        assert got == val, f"{name} 读回来不一致（{len(got)} vs {len(val)} 字节）"
+    st = mx("stat", p, "/f").stdout.decode()
+    assert "外置" in st, "16 条 700 字节属性不可能全内联，stat 应当标出外置"
+    mx("fsck", p)
+    # 删掉几条，剩下的仍然好
+    for i in range(4):
+        mx("xattr-set", p, "/f", f"user.k{i:02d}", "x")  # 改成小值应当回到内联
+    for i in range(4, 16):
+        got = mx("xattr-get", p, "/f", f"user.k{i:02d}").stdout.decode()
+        assert got == vals[f"user.k{i:02d}"], f"改小值把 user.k{i:02d} 弄坏了"
+    mx("fsck", p)
+
+
+@case("dav", "WebDAV 大文件与并发：8 MiB 往返逐字节一致，4 路并发写不串味，事后 fsck 干净")
+def _():
+    import hashlib
+    import threading
+    p = img("dav4.mxfs", size="64M")
+    srv = dav(p)
+    data = bytes((i * 131 + 7) % 256 for i in range(8 << 20))
+    try:
+        st, _, _ = srv.req("PUT", "/big.bin", body=data)
+        assert st == 201, st
+        st, back, _ = srv.req("GET", "/big.bin")
+        assert st == 200 and hashlib.sha256(back).digest() == hashlib.sha256(data).digest(), "8 MiB 往返不一致"
+        st, _, _ = srv.req("MKCOL", "/par")
+        assert st == 201, st
+
+        errs = []
+
+        def put(i):
+            try:
+                body = (f"file-{i}-" * 8000).encode()
+                c, _, _ = srv.req("PUT", f"/par/f{i}.txt", body=body)
+                if c not in (201, 204):
+                    errs.append((i, c))
+            except Exception as e:  # noqa: BLE001
+                errs.append((i, repr(e)))
+
+        ts = [threading.Thread(target=put, args=(i,)) for i in range(4)]
+        [t.start() for t in ts]
+        [t.join() for t in ts]
+        assert not errs, f"并发写报错: {errs}"
+        for i in range(4):
+            st, body, _ = srv.req("GET", f"/par/f{i}.txt")
+            assert body == (f"file-{i}-" * 8000).encode(), f"第 {i} 个文件内容串了"
+    finally:
+        srv.close()
+    mx("fsck", p)
+
+
 GROUPS = set(sys.argv[1:])
 
 
 def main():
-    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross", "ux"]
+    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross", "ux", "dav"]
     fails = 0
     for g in order:
         rows = [r for r in results if r[0] == g]

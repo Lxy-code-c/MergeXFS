@@ -3,6 +3,7 @@ package fs
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -304,5 +305,97 @@ func TestXattrManySmallStayInline(t *testing.T) {
 	}
 	if rep.XattrChunks != 0 {
 		t.Fatalf("没写大属性却出现了 %d 个属性块", rep.XattrChunks)
+	}
+}
+
+// TestManyXattrsSpillAll：属性条数不再受 inode 记录大小限制。
+// 以前只会把"刚写的那一条"外置，其余仍内联，属性一多照样撑爆；
+// 现在按"大的先走"逐条外置，直到整体装得下。
+func TestManyXattrsSpillAll(t *testing.T) {
+	f, dev := mkfsMem(t, 2048, FormatOptions{})
+	if err := f.WriteFile("/many", []byte("data")); err != nil {
+		t.Fatal(err)
+	}
+	const n = 16
+	val := func(i int) []byte {
+		b := make([]byte, 700)
+		for j := range b {
+			b[j] = byte(i*37 + j)
+		}
+		return b
+	}
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("user.k%02d", i)
+		if err := f.SetXattr("/many", name, val(i)); err != nil {
+			t.Fatalf("第 %d 条属性写不进去: %v", i, err)
+		}
+	}
+	for i := 0; i < n; i++ {
+		name := fmt.Sprintf("user.k%02d", i)
+		got, err := f.GetXattr("/many", name)
+		if err != nil {
+			t.Fatalf("读第 %d 条: %v", i, err)
+		}
+		if !bytes.Equal(got, val(i)) {
+			t.Fatalf("第 %d 条内容不一致: %d 字节", i, len(got))
+		}
+	}
+	st, err := f.Stat("/many")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobs := 0
+	for _, x := range st.Xattrs {
+		if _, _, ok := parseXattrMarker(x.Name, x.Value); ok {
+			blobs++
+		}
+	}
+	if blobs == 0 {
+		t.Fatal("16 条 700 字节属性不可能全塞进 4 KiB 的 inode，应当有外置的")
+	}
+	if report, err := f.Fsck(false); err != nil || report == nil {
+		t.Fatalf("fsck 报错: %v", err)
+	}
+
+	// 重开：标记要能解析，内容不丢
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f = reopen(t, dev, "")
+	defer f.Close()
+	for i := 0; i < n; i++ {
+		got, err := f.GetXattr("/many", fmt.Sprintf("user.k%02d", i))
+		if err != nil || !bytes.Equal(got, val(i)) {
+			t.Fatalf("重开后第 %d 条不一致: %v", i, err)
+		}
+	}
+	// 删掉几条，剩下仍可读，且不留下垃圾块
+	for i := 0; i < 4; i++ {
+		if err := f.RemoveXattr("/many", fmt.Sprintf("user.k%02d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 4; i < n; i++ {
+		if got, err := f.GetXattr("/many", fmt.Sprintf("user.k%02d", i)); err != nil || !bytes.Equal(got, val(i)) {
+			t.Fatalf("删除后第 %d 条不一致: %v", i, err)
+		}
+	}
+	if _, err := f.Fsck(false); err != nil {
+		t.Fatalf("删除后 fsck 报错: %v", err)
+	}
+	// 把外置的大值换成小值，应当能回到内联
+	if err := f.SetXattr("/many", "user.k05", []byte("small")); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = f.Stat("/many")
+	for _, x := range st.Xattrs {
+		if x.Name == "user.k05" {
+			if _, _, ok := parseXattrMarker(x.Name, x.Value); ok {
+				t.Fatal("换成小值后仍是外置标记")
+			}
+		}
+	}
+	if got, _ := f.GetXattr("/many", "user.k05"); string(got) != "small" {
+		t.Fatalf("换成小值后读回: %q", got)
 	}
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -88,24 +89,35 @@ var (
 	_ gofs.NodeRemovexattrer = (*mxNode)(nil)
 )
 
+// errno 把内部错误翻成 POSIX 错误码。用 errors.Is 而不是 ==：
+// fs 的错误常常包着一层说明文字（"已存在: 本卷不区分大小写，已有 README"），
+// 直接比较会一律落成 EIO，shell 里看到的就是莫名其妙的"输入/输出错误"。
 func errno(err error) syscall.Errno {
-	switch err {
-	case nil:
+	switch {
+	case err == nil:
 		return 0
-	case mxfs.ErrNotFound:
+	case errors.Is(err, mxfs.ErrNotFound):
 		return syscall.ENOENT
-	case mxfs.ErrExists:
+	case errors.Is(err, mxfs.ErrExists):
 		return syscall.EEXIST
-	case mxfs.ErrNotDir:
+	case errors.Is(err, mxfs.ErrNotDir):
 		return syscall.ENOTDIR
-	case mxfs.ErrIsDir:
+	case errors.Is(err, mxfs.ErrIsDir):
 		return syscall.EISDIR
-	case mxfs.ErrNotEmpty:
-		return syscall.ENOTEMPTY
-	case mxfs.ErrNoSpace:
-		return syscall.ENOSPC
-	case mxfs.ErrInvalid:
+	case errors.Is(err, mxfs.ErrIsSymlink):
 		return syscall.EINVAL
+	case errors.Is(err, mxfs.ErrNotEmpty):
+		return syscall.ENOTEMPTY
+	case errors.Is(err, mxfs.ErrNoSpace):
+		return syscall.ENOSPC
+	case errors.Is(err, mxfs.ErrInvalid):
+		return syscall.EINVAL
+	case errors.Is(err, mxfs.ErrReadOnly):
+		return syscall.EROFS
+	case errors.Is(err, mxfs.ErrEncrypted), errors.Is(err, mxfs.ErrBadPass):
+		return syscall.EACCES
+	case errors.Is(err, mxfs.ErrCorrupt):
+		return syscall.EIO
 	default:
 		return syscall.EIO
 	}

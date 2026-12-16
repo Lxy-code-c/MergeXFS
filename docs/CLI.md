@@ -33,6 +33,34 @@ mxfs mkfs backup.mxfs --size 64G --label 归档卷 --replicas 2
 mxfs mkfs vault.mxfs --size 4G --pass '正确马电池订书钉'
 ```
 
+## 当网络盘用（WebDAV）
+
+不想装 FUSE、没有 root，也能把卷挂成网络盘——Windows 资源管理器、macOS Finder、rclone、RaiDrive 都直接支持 WebDAV。
+
+```bash
+mxfs webdav disk.mxfs --addr 127.0.0.1:8080            # 本机浏览器/命令行直接访问
+mxfs webdav disk.mxfs --addr 0.0.0.0:8080 --user me --http-pass 强口令   # 给别的机器用
+mxfs webdav disk.mxfs --addr 127.0.0.1:8080 --ro        # 只读分享
+```
+
+| 参数 | 说明 |
+|---|---|
+| `--addr IP:端口` | 监听地址，默认 `127.0.0.1:8080`；写 `:0` 会自动挑空端口并打印出来 |
+| `--user` / `--http-pass` | 基本认证，两个必须一起给；不给就是匿名可读写（只建议绑定 127.0.0.1） |
+| `--pass` | 加密卷的口令（别和 `--http-pass` 混了） |
+| `--ro` | 只读 |
+
+支持的方法：`OPTIONS`、`GET`/`HEAD`（含 `Range` 断点续传）、`PUT`、`DELETE`、`MKCOL`、`PROPFIND`（`Depth: 0/1`）、`COPY`、`MOVE`（`Overwrite: T/F`）、`LOCK`/`UNLOCK`、`PROPPATCH`。
+
+各系统怎么连：
+
+- **Windows 11**：`net use Z: \\127.0.0.1@8080\DavWWWRoot /user:me 强口令`（"映射网络驱动器"里填 `http://127.0.0.1:8080/` 也行）。注意 Explorer 默认要求 HTTPS，走 http 时需要允许基本认证或改用回环地址。
+- **macOS**：Finder「前往 → 连接服务器」填 `http://127.0.0.1:8080/`。
+- **rclone**：`rclone config` 选 `webdav`，url 填上面地址即可 `rclone sync`。
+- **手机**：Solid Explorer、Documents 等文件管理器选 WebDAV。
+
+诚实的边界：`LOCK` 是**最简实现**——会发令牌、让 Finder 走完"先锁再写"的流程，但不做多客户端互斥仲裁（后到的锁覆盖前一个）；`PROPPATCH` 一律回 `207 + 403`（不支持自定义属性，Finder 打标签不会因此挂掉）；认证是 HTTP 基本认证，跨网络请自己套 TLS 反向代理。
+
 ## 看
 
 | 命令 | 说明 |

@@ -40,7 +40,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs symlink <镜像> <目标> <链接路径>
   mxfs truncate <镜像> <路径> <新大小>   # 截断/扩展（扩展部分是稀疏空洞）
   mxfs xattr-set <镜像> <路径> <属性名> <值> | --from <本地文件>
-  mxfs xattr-get <镜像> <路径> <属性名>
+  mxfs xattr-get <镜像> <路径> <属性名> [--to 本地文件]
   mxfs extents <镜像> <路径>            # 打印数据块映射（诊断用）
   mxfs df   <镜像>
   mxfs fsck <镜像> [--repair]
@@ -51,6 +51,8 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]
   mxfs bench <镜像> [--size 64M]
   mxfs mount <镜像> <挂载点>              # 需要 -tags fuse 构建
+  mxfs webdav <镜像> [--addr 127.0.0.1:8080] [--user 用户 --http-pass 口令] [--ro]
+                                          # 不用 root/FUSE，Windows/macOS 直接挂 WebDAV
   mxfs version                            # 打印版本
 
 口令也可用环境变量 MXFS_PASS 提供。
@@ -127,6 +129,8 @@ func main() {
 		err = withFS(args, cmdBench)
 	case "mount":
 		err = cmdMount(args)
+	case "webdav", "dav":
+		err = cmdWebDAV(args)
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:
@@ -831,7 +835,19 @@ func cmdXattrSet(f *fs.FS, args []string) error {
 
 func cmdXattrGet(f *fs.FS, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs xattr-get <镜像> <路径> <名>")
+		return fmt.Errorf("用法: mxfs xattr-get <镜像> <路径> <名> [--to 本地文件]")
+	}
+	to := ""
+	for i := 2; i < len(args); i++ {
+		switch {
+		case args[i] == "--to" && i+1 < len(args):
+			to = args[i+1]
+			i++
+		case strings.HasPrefix(args[i], "--to="):
+			to = strings.TrimPrefix(args[i], "--to=")
+		default:
+			return fmt.Errorf("xattr-get: 不认识的参数 %s", args[i])
+		}
 	}
 	v, err := f.GetXattr(args[0], args[1])
 	if errors.Is(err, fs.ErrNotFound) {
@@ -840,7 +856,23 @@ func cmdXattrGet(f *fs.FS, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("%s\n", v)
+	if to != "" {
+		if err := os.WriteFile(to, v, 0o644); err != nil {
+			return err
+		}
+		fmt.Printf("已写出 %d 字节到 %s\n", len(v), to)
+		return nil
+	}
+	// 原样写字节，不多补换行：属性值可能是 PNG/资源分支这类二进制，
+	// 多一个 0x0A 就让 `xattr-get ... > f` 拿到的文件和原始字节不一致。
+	if _, err := os.Stdout.Write(v); err != nil {
+		return err
+	}
+	if st, err := os.Stdout.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+		if len(v) == 0 || v[len(v)-1] != '\n' {
+			fmt.Println()
+		}
+	}
 	return nil
 }
 
