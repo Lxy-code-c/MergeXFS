@@ -429,17 +429,28 @@ func safeName(name string) bool {
 
 // exportName 把卷内名字转成各系统都能落地的名字：Windows 非法字符、控制字符
 // 和 % 本身转义成 %XX，这样"导出的目录拷到 Windows"不会出现建不出来的文件。
+// exportName 把镜像里的名字转成能安全落地的名字。
+// 注意这里要挡住三类"不是非法字符、但会把文件写到目标目录之外"的名字：
+//   - 含 '/' 或 NUL：正常 XFS 不该出现，但损坏/构造过的镜像可以有；
+//   - "." 与 ".."：导出时 filepath.Join(local, "..") 会直接跳出目标目录。
+// 全部按 %XX 转义，导出结果保持可预测。
 func exportName(name string) string {
 	var b strings.Builder
 	for i := 0; i < len(name); i++ {
 		c := name[i]
-		if c < 0x20 || c == 0x7f || strings.IndexByte(`\:*?"<>|%`, c) >= 0 {
+		if c < 0x20 || c == 0x7f || strings.IndexByte(`\:*?"<>|%`, c) >= 0 || c == '/' {
 			fmt.Fprintf(&b, "%%%02X", c)
 			continue
 		}
 		b.WriteByte(c)
 	}
-	return b.String()
+	out := b.String()
+	// 整名就是 . 或 ..（或转义后仍构成它们）时再转义一次点号
+	switch out {
+	case ".", "..":
+		out = strings.ReplaceAll(out, ".", "%2E")
+	}
+	return out
 }
 
 func humanBytes(b int64) string {
