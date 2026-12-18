@@ -43,13 +43,20 @@ func decodeExtent(buf []byte) (*extent, error) {
 	if len(buf) < 28 {
 		return nil, ErrCorrupt
 	}
-	return &extent{
+	e := &extent{
 		RawLen:    binary.BigEndian.Uint32(buf[0:4]),
 		StoredLen: binary.BigEndian.Uint32(buf[4:8]),
 		Comp:      buf[8],
 		Nrep:      buf[9],
 		Phys:      [2]uint64{binary.BigEndian.Uint64(buf[12:20]), binary.BigEndian.Uint64(buf[20:28])},
-	}, nil
+	}
+	// 一条 extent 最多承载 ChunkSize 字节，压缩后不超过磁盘负载大小。
+	// 不校验的话，损坏/构造过的镜像可以塞一个 RawLen = 4e9 的记录，
+	// 读文件时 make([]byte, e.RawLen) 直接顶到 4 GB —— 单条记录就够把进程拖垮。
+	if e.RawLen > ChunkSize || e.StoredLen > disk.PayloadSize {
+		return nil, ErrCorrupt
+	}
+	return e, nil
 }
 
 func (fs *FS) compressEnabled() bool { return fs.sup.Flags&FlagCompress != 0 }

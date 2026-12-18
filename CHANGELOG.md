@@ -1,5 +1,15 @@
 # 版本记录
 
+## v0.1.15 — 安全加固：extent 长度按块上限校验
+
+`decodeExtent` 直接从磁盘记录里取 `RawLen` / `StoredLen`，没有任何上界。一条 extent 最多只承载
+`ChunkSize`（4048）字节，但构造过的镜像可以塞 `RawLen = 4e9`：读文件时 `make([]byte, e.RawLen)`
+就按这个值分配，单条记录足以让进程 OOM 或被 `makeslice` 打崩。
+
+现在 `decodeExtent` 一律拒绝 `RawLen > ChunkSize` 或 `StoredLen > PayloadSize` 的记录，按 `ErrCorrupt`
+处理（和"记录太短"同一个口径）。新增 `TestDecodeExtentRejectsOversizedLen`；
+`300 KB` 文件写入→读出的端到端回环仍逐字节一致。
+
 ## v0.1.14 — 安全修复：恶意/损坏镜像的名字可以导出到目标目录之外
 
 `exportName` 只转义了 `\ : * ? " < > | %` 和控制字符，没管 `/`，也没管整名恰好是 `.` 或 `..`。
