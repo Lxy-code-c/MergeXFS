@@ -84,7 +84,7 @@ func cmdWebDAV(args []string) error {
 	}
 	defer v.Close()
 
-	srv := &davServer{vfs: v, ro: ro, user: user, pass: httpPass, locks: map[string]string{}}
+	srv := &davServer{vfs: v, ro: ro, user: user, pass: httpPass, locks: map[string]davLock{}}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("监听 %s 失败: %w", addr, err)
@@ -138,7 +138,30 @@ type davServer struct {
 	pass string
 
 	mu    sync.Mutex
-	locks map[string]string // 路径 -> 令牌（最简：后到覆盖）
+	locks map[string]davLock // 路径 -> 锁（最简：后到覆盖）
+}
+
+// davLock 带过期时间：客户端 LOCK 之后不 UNLOCK 就断线是常态，
+// 只增不删的 map 会被慢慢撑大（每个不同路径一条，等于可以无限灌内存）。
+type davLock struct {
+	token   string
+	expires time.Time
+}
+
+const (
+	// lockTTL 与响应里声明的 <D:timeout>Second-3600</D:timeout> 保持一致
+	lockTTL = time.Hour
+	// maxLocks 兜住"一秒一个 LOCK"的最坏情况，超了直接拒绝而不是无限增长
+	maxLocks = 4096
+)
+
+// sweepLocks 清掉过期锁；调用方必须已持 s.mu。
+func (s *davServer) sweepLocks(now time.Time) {
+	for k, v := range s.locks {
+		if !v.expires.After(now) {
+			delete(s.locks, k)
+		}
+	}
 }
 
 // ---- 路径与认证 ----
@@ -600,9 +623,17 @@ func (s *davServer) copyMove(w http.ResponseWriter, r *http.Request, p string) {
 // ---- LOCK ----
 
 func (s *davServer) lock(w http.ResponseWriter, r *http.Request, p string) {
-	token := fmt.Sprintf("opaquelocktoken:%d-%d", time.Now().UnixNano(), len(s.locks))
+	now := time.Now()
 	s.mu.Lock()
-	s.locks[p] = token
+	s.sweepLocks(now)
+	if _, exists := s.locks[p]; !exists && len(s.locks) >= maxLocks {
+		s.mu.Unlock()
+		// 507 是 RFC 4918 里"服务端存不下锁"的标准回法
+		http.Error(w, "锁表已满（清理后仍超过上限），稍后再试", http.StatusInsufficientStorage)
+		return
+	}
+	token := fmt.Sprintf("opaquelocktoken:%d-%d", now.UnixNano(), len(s.locks))
+	s.locks[p] = davLock{token: token, expires: now.Add(lockTTL)}
 	s.mu.Unlock()
 	w.Header().Set("Lock-Token", "<"+token+">")
 	body := xml.Header + `<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>` +
