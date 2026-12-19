@@ -433,6 +433,7 @@ func safeName(name string) bool {
 // 注意这里要挡住三类"不是非法字符、但会把文件写到目标目录之外"的名字：
 //   - 含 '/' 或 NUL：正常 XFS 不该出现，但损坏/构造过的镜像可以有；
 //   - "." 与 ".."：导出时 filepath.Join(local, "..") 会直接跳出目标目录。
+//
 // 全部按 %XX 转义，导出结果保持可预测。
 func exportName(name string) string {
 	var b strings.Builder
