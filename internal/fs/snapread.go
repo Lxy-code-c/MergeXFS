@@ -16,13 +16,18 @@ import (
 // 为什么必须有：WebDAV/FUSE 下载一个文件时，如果同时有人 PUT 覆盖同名文件，
 // 按"实时 inode"读会在中途撞到新的大小，HTTP 的 Content-Length 就对不上——
 // 客户端收到的是"半截文件 + 连接异常"，Windows 资源管理器会直接报复制失败。
-// 数据块本身是写时复制的，旧块在 GC 之前不会被复用，所以定格读取是安全的。
+// 注意：光把块号拍下来还不够——那些块在树里已经不再被引用，一次 GC 就会把它们
+// 放回空闲表，紧接着的写事务会把别的内容写进去，下载到的是"半截旧内容 + 新内容"
+// 且长度还对得上（2026-12-25 审计复现）。所以打开时要把块钉住（pin），
+// GC 的 mark 阶段把钉住的块当活块，Close 时再松手。
 type SnapReader struct {
 	fs     *FS
 	size   int64
 	chunks []uint64 // 升序
 	exts   []extent
 	pos    int64
+	pinned []uint64 // 已钉住的物理块号
+	closed bool
 }
 
 // maxSnapChunks 是定格读取愿意缓存的最大块数（约 16 GiB 稠密文件）。
@@ -30,8 +35,12 @@ type SnapReader struct {
 const maxSnapChunks = 4 << 20
 
 // OpenSnap 打开一个定格读取器。返回 ErrTooBig 时调用方应改用流式读。
+// 整个过程在读事务里完成：查 inode、扫 extent、钉块三件事不能被 GC 插进来，
+// 否则可能钉到已经被回收的块号上。
 func (fs *FS) OpenSnap(path string) (*SnapReader, error) {
-	in, err := fs.Stat(path)
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	in, err := tx.resolve(path)
 	if err != nil {
 		return nil, err
 	}
@@ -60,8 +69,39 @@ func (fs *FS) OpenSnap(path string) (*SnapReader, error) {
 	if len(chunks) > maxSnapChunks {
 		return nil, ErrTooBig
 	}
-	sort.Slice(chunks, func(i, j int) bool { return chunks[i] < chunks[j] })
-	return &SnapReader{fs: fs, size: int64(in.Size), chunks: chunks, exts: exts}, nil
+	// chunks 与 exts 必须成对排序：只排 chunks 会让块号和 extent 错位，
+	// 读出来的是别的块的内容（静默错数据，比报错难查得多）。
+	idx := make([]int, len(chunks))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.Slice(idx, func(a, b int) bool { return chunks[idx[a]] < chunks[idx[b]] })
+	sortedChunks := make([]uint64, len(chunks))
+	sortedExts := make([]extent, len(exts))
+	for i, j := range idx {
+		sortedChunks[i] = chunks[j]
+		sortedExts[i] = exts[j]
+	}
+	var pinList []uint64
+	for _, e := range sortedExts {
+		pinList = append(pinList, e.Phys[0])
+		if e.Nrep >= 2 {
+			pinList = append(pinList, e.Phys[1])
+		}
+	}
+	fs.pinBlocks(pinList)
+	return &SnapReader{fs: fs, size: int64(in.Size), chunks: sortedChunks, exts: sortedExts, pinned: pinList}, nil
+}
+
+// Close 松开钉住的块。重复调用安全。
+func (r *SnapReader) Close() error {
+	if r.closed {
+		return nil
+	}
+	r.closed = true
+	r.fs.unpinBlocks(r.pinned)
+	r.pinned = nil
+	return nil
 }
 
 // Size 是打开那一刻的文件大小。
@@ -134,6 +174,38 @@ func (r *SnapReader) Read(p []byte) (int, error) {
 	n, err := r.ReadAt(p, r.pos)
 	r.pos += int64(n)
 	return n, err
+}
+
+func (fs *FS) pinBlocks(bs []uint64) {
+	fs.pinsMu.Lock()
+	defer fs.pinsMu.Unlock()
+	if fs.pins == nil {
+		fs.pins = make(map[uint64]int)
+	}
+	for _, b := range bs {
+		fs.pins[b]++
+	}
+}
+
+func (fs *FS) unpinBlocks(bs []uint64) {
+	fs.pinsMu.Lock()
+	defer fs.pinsMu.Unlock()
+	for _, b := range bs {
+		if n := fs.pins[b]; n > 1 {
+			fs.pins[b] = n - 1
+		} else {
+			delete(fs.pins, b)
+		}
+	}
+}
+
+// markPinned 把钉住的块标成活块，GC 的 mark 阶段调用。
+func (fs *FS) markPinned(bs *bitset) {
+	fs.pinsMu.Lock()
+	defer fs.pinsMu.Unlock()
+	for b := range fs.pins {
+		bs.set(b)
+	}
 }
 
 func (r *SnapReader) chunkData(e extent) ([]byte, error) {

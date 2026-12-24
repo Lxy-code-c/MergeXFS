@@ -27,6 +27,11 @@ type FS struct {
 	// 否则一次写爆盘的失败操作会永久占住这些块（直到下次 GC）。
 	curAlloc []uint64
 
+	// pins 是活跃 SnapReader 钉住的物理块（块号 → 引用计数）。
+	// GC 的 mark 阶段必须把它们当活块，否则"定格读取"会在下载中途被新数据覆盖。
+	pinsMu sync.Mutex
+	pins   map[uint64]int
+
 	ro       bool   // 以只读方式打开：所有写事务直接拒绝
 	roReason string // 只读的原因（--ro 或卷带未知特性位）
 	// journalReplayed 表示这次打开靠事务日志补齐了一次未完成的提交

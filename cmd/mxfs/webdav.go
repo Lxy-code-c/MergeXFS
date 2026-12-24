@@ -483,6 +483,7 @@ func (s *davServer) get(w http.ResponseWriter, r *http.Request, p string) {
 	// Windows 资源管理器收到"半截文件+连接异常"，整个复制失败。
 	var rs io.ReadSeeker
 	if snap, err := s.vfs.OpenSnap(p); err == nil {
+		defer snap.Close() // 松手之后那些块才能被 GC 回收
 		rs = snap
 		w.Header().Set("Content-Length", fmt.Sprint(snap.Size()))
 	} else {

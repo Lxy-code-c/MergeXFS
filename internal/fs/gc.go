@@ -121,6 +121,8 @@ func (fs *FS) GC() (freed uint64, err error) {
 			return 0, err
 		}
 	}
+	// 活跃的定格读取器钉住的块不能回收：它们已经不在树里，但正在被下载。
+	fs.markPinned(bs)
 	fs.used = bs // 先切换，后续分配记到新位图
 	// 剪枝：去重索引里指向死块的条目
 	var deadKeys []btree.Key

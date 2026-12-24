@@ -60,3 +60,53 @@ func TestSnapReaderRange(t *testing.T) {
 		t.Fatalf("Range 读错: n=%d", n)
 	}
 }
+
+// 2026-12-25 审计回归：GC 把旧块放回空闲表、紧接着写事务复用这些块时，
+// 已打开的 SnapReader 不能被污染（此前会读到新写进去的内容，长度还对得上）。
+// 修法：OpenSnap 钉块，GC 的 mark 阶段把钉住的块当活块。
+func TestSnapReaderPinnedAcrossGC(t *testing.T) {
+	f, _ := mkfsMem(t, 2048, FormatOptions{})
+	A := bytes.Repeat([]byte("AAAA"), 100000) // ~400 KiB
+	B := bytes.Repeat([]byte("BBBB"), 100000)
+	C := bytes.Repeat([]byte("CCCC"), 100000)
+	if err := f.WriteFile("/f", A); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := f.OpenSnap("/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 覆盖 /f：旧块被释放（要等 GC 才真正回到空闲表）
+	if err := f.WriteFile("/f", B); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.GC(); err != nil {
+		t.Fatal(err)
+	}
+	// 再写几个大文件把空闲块吃干净，逼迫分配器复用刚释放的块
+	for i := 0; i < 8; i++ {
+		if err := f.WriteFile("/g"+string(rune('a'+i)), C); err != nil {
+			t.Logf("第 %d 个填充文件失败（空间可能不够，正常）：%v", i, err)
+			break
+		}
+	}
+	got := make([]byte, len(A)+16)
+	n, err := snap.ReadAt(got, 0)
+	if err != nil && err != io.EOF {
+		t.Fatal(err)
+	}
+	if n != len(A) {
+		t.Fatalf("读到 %d 字节", n)
+	}
+	if !bytes.Equal(got[:n], A) {
+		// 找出第一处差异，方便判断是不是块被复用
+		idx := 0
+		for i := range A {
+			if got[i] != A[i] {
+				idx = i
+				break
+			}
+		}
+		t.Fatalf("定格读取被破坏：首个差异在偏移 %d（块号 %d），读到 %q", idx, idx/4048, got[idx:idx+8])
+	}
+}
