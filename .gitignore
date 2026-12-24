@@ -2,3 +2,4 @@
 /mxfs-fuse
 /dist/
 *.mxfs
+.fuse*

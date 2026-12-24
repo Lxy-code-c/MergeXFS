@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"mergexfs/internal/disk"
 	"mergexfs/internal/fs"
@@ -437,13 +438,25 @@ func safeName(name string) bool {
 // 全部按 %XX 转义，导出结果保持可预测。
 func exportName(name string) string {
 	var b strings.Builder
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		if c < 0x20 || c == 0x7f || strings.IndexByte(`\:*?"<>|%`, c) >= 0 || c == '/' {
-			fmt.Fprintf(&b, "%%%02X", c)
+	// 按 UTF-8 逐个 rune 走：坏字节（构造出来的镜像可以有）必须转义，
+	// 否则导到 Windows/macOS 上会被替换成 ? 或者直接失败，用户看到的就是"名字丢了"。
+	for i := 0; i < len(name); {
+		r, size := utf8.DecodeRuneInString(name[i:])
+		if r == utf8.RuneError && size == 1 {
+			fmt.Fprintf(&b, "%%%02X", name[i])
+			i++
 			continue
 		}
-		b.WriteByte(c)
+		if size == 1 {
+			c := name[i]
+			if c < 0x20 || c == 0x7f || strings.IndexByte(`\:*?"<>|%`, c) >= 0 || c == '/' {
+				fmt.Fprintf(&b, "%%%02X", c)
+				i++
+				continue
+			}
+		}
+		b.WriteString(name[i : i+size])
+		i += size
 	}
 	out := b.String()
 	// 整名就是 . 或 ..（或转义后仍构成它们）时再转义一次点号
@@ -1165,20 +1178,27 @@ func cmdGrow(args []string) error {
 	if err != nil {
 		return err
 	}
-	if nblk <= dev.NumBlocks() {
-		return fmt.Errorf("目标大小 %s 不大于当前 %s（grow 只能变大）",
-			humanBytes(int64(nblk)*disk.BlockSize), humanBytes(int64(dev.NumBlocks())*disk.BlockSize))
+	// 先打开卷：Open 会把"镜像文件已扩容、超级块没写"的尾巴认领掉，
+	// 之后"当前大小"才是真实可用的容量。
+	f, err := fs.Open(dev, fs.OpenOptions{Passphrase: *pass})
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	cur := f.Super().TotalBlocks
+	if nblk == cur {
+		fmt.Printf("已经是 %s，无需扩容\n", humanBytes(int64(cur)*disk.BlockSize))
+		return nil
+	}
+	if nblk < cur {
+		return fmt.Errorf("目标大小 %s 小于当前 %s（grow 只能变大）",
+			humanBytes(int64(nblk)*disk.BlockSize), humanBytes(int64(cur)*disk.BlockSize))
 	}
 	if nblk > dev.NumBlocks() {
 		if err := dev.Grow(nblk); err != nil {
 			return err
 		}
 	}
-	f, err := fs.Open(dev, fs.OpenOptions{Passphrase: *pass})
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 	if err := f.Grow(nblk); err != nil {
 		return err
 	}
@@ -1227,6 +1247,7 @@ func cmdExport(f *fs.FS, args []string) error {
 		}
 	}
 	renamed, reserved, xattrItems := 0, 0, 0
+	longPaths := 0
 	sparseSaved := int64(0)
 	// 硬链接：镜像里同 inode 的多个名字，导出后用 os.Link 重新连起来，
 	// 而不是写出几份内容一模一样的独立文件。
@@ -1272,6 +1293,11 @@ func cmdExport(f *fs.FS, args []string) error {
 			}
 			fp := strings.TrimSuffix(path, "/") + "/" + e.Name
 			lp := filepath.Join(local, name)
+			// Windows 的资源管理器、很多老程序仍然卡在 MAX_PATH(260)：路径太长不会报错，
+			// 而是"文件看不见/复制失败"。提前告诉用户，别等拷到一半才发现。
+			if portability && len(lp) > 240 {
+				longPaths++
+			}
 			in, err := f.Stat(fp)
 			if err != nil {
 				return err
@@ -1361,6 +1387,9 @@ func cmdExport(f *fs.FS, args []string) error {
 	}
 	if renamed > 0 {
 		fmt.Printf("已避让 %d 个大小写冲突的名字（加 ~2 后缀），文件名保持不变的那份优先\n", renamed)
+	}
+	if longPaths > 0 {
+		fmt.Fprintf(os.Stderr, "警告: %d 个路径超过 240 个字符，Windows 资源管理器/部分程序可能打不开（可先把镜像挂到盘符，或用文件路径前缀 \\\\?\\）\n", longPaths)
 	}
 	if linkedOut > 0 {
 		fmt.Printf("已重建 %d 个硬链接（同一份数据，不重复占空间）\n", linkedOut)

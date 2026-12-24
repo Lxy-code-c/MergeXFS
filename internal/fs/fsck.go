@@ -3,6 +3,7 @@ package fs
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"mergexfs/internal/btree"
 	"mergexfs/internal/disk"
@@ -55,6 +56,15 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 		e   DirEntry
 	}
 	var dirents []direntRec
+	// 注意：数据块是可以被多个 inode 共用的——cp 走写时复制、去重也共享同一块，
+	// 写的时候一律分配新块，所以"共用"本身不是错误（早期版本这里误报过，见 v0.1.17）。
+	var chunksByIno = map[uint64][]uint64{}
+
+	type staleExtent struct {
+		ino, chunk uint64
+		size       uint64
+	}
+	var staleExtents []staleExtent
 
 	chunkSeen := map[uint64]map[uint64]int{}
 	var scanErr error
@@ -83,6 +93,7 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 			}
 			rep.Extents++
 			extentIno[k.Ino()]++
+			chunksByIno[k.Ino()] = append(chunksByIno[k.Ino()], k.Arg())
 			for i := 0; i < int(e.Nrep) && i < 2; i++ {
 				rep.DataBlocks++
 				payload := make([]byte, 4048)
@@ -120,6 +131,7 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 			m[k.Arg()] = len(v)
 		case 0x06:
 			rep.Snapshots++
+
 		}
 		return true
 	})
@@ -142,6 +154,22 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 		}
 	}
 
+	// 名字本身必须能在任何系统上安全出现：空名、"."/".."/带路径分隔符的名字
+	// 都是构造/损坏镜像的产物，导出时只能跳过，留着就是一颗定时炸弹。
+	for _, d := range dirents {
+		bad := d.e.Name == "" || d.e.Name == "." || d.e.Name == ".." ||
+			strings.ContainsAny(d.e.Name, "/\x00") || len(d.e.Name) > MaxNameLen
+		if !bad {
+			continue
+		}
+		rep.Errors = append(rep.Errors, fmt.Sprintf("目录 %s 里有非法名字 %q（空名 / . / .. / 带分隔符 / 超长）", d.dir, d.e.Name))
+		if repair {
+			if err := tx.removeDirent(parseU64(d.dir), d.e.Name); err == nil {
+				rep.Repaired++
+			}
+		}
+	}
+
 	// 不区分大小写的卷上，同一目录里不允许两个名字折叠后相同——
 	// 那正是 exFAT/APFS 卷在两套系统之间来回插之后"同一份文件长两个"的源头。
 	if fs.casefold() {
@@ -158,6 +186,29 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 				continue
 			}
 			m[f] = d.e.Name
+		}
+	}
+
+	// extent 的块号必须在文件长度之内：超出 EOF 的块只会白占空间，
+	// 而且会让"读文件"和"df"对不上（多见于中断的截短/追加）。
+	for ino, chunks := range chunksByIno {
+		in := inodeObjs[ino]
+		if in == nil {
+			continue
+		}
+		for _, chunk := range chunks {
+			if chunk*ChunkSize >= in.Size {
+				staleExtents = append(staleExtents, staleExtent{ino: ino, chunk: chunk, size: in.Size})
+			}
+		}
+	}
+	for _, st := range staleExtents {
+		rep.Errors = append(rep.Errors, fmt.Sprintf("inode %d 的第 %d 块在文件末尾之外（文件 %d 字节），占着空间却读不到",
+			st.ino, st.chunk, st.size))
+		if repair {
+			if _, err := tx.fs.tree.Delete(btreeExtentKey(st.ino, st.chunk)); err == nil {
+				rep.Repaired++
+			}
 		}
 	}
 

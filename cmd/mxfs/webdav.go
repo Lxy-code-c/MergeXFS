@@ -477,9 +477,18 @@ func (s *davServer) get(w http.ResponseWriter, r *http.Request, p string) {
 	}
 	w.Header().Set("ETag", tag)
 	w.Header().Set("Content-Type", contentTypeOf(p))
-	// 流式 + Range：ServeContent 只要一个 ReadSeeker，这里按偏移读 inode，
-	// 不把整个文件装进内存（8 MiB 还行，4 GiB 就不行了）。
-	http.ServeContent(w, r, path.Base(p), time.Unix(0, in.Mtime), &davFile{vfs: s.vfs, ino: in.Ino, size: int64(in.Size)})
+	// 流式 + Range：ServeContent 只要一个 ReadSeeker。
+	// 优先用"定格读取器"：下载过程中有人覆盖同名文件时，本次下载仍然发的是
+	// 打开那一刻的那一份完整内容——否则 Content-Length 会和实际字节数对不上，
+	// Windows 资源管理器收到"半截文件+连接异常"，整个复制失败。
+	var rs io.ReadSeeker
+	if snap, err := s.vfs.OpenSnap(p); err == nil {
+		rs = snap
+		w.Header().Set("Content-Length", fmt.Sprint(snap.Size()))
+	} else {
+		rs = &davFile{vfs: s.vfs, ino: in.Ino, size: int64(in.Size)}
+	}
+	http.ServeContent(w, r, path.Base(p), time.Unix(0, in.Mtime), rs)
 }
 
 func (s *davServer) put(w http.ResponseWriter, r *http.Request, p string) {

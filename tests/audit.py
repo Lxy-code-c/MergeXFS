@@ -1203,6 +1203,71 @@ def _():
     assert z.st_blocks * 512 < 8 << 20, f"导出又写实了: {z.st_blocks * 512} 字节"
     mx("fsck", p)
 
+@case("misc", "掉电窗口：数据写完/树写完/扩容写完被杀，旧内容必须还在且卷健康")
+def _():
+    for mode in ("data", "tree", "grow"):
+        p = img(f"win-{mode}.mxfs")
+        mx("put", p, wf("win-old.txt", b"old-content\n"), "/target")
+        env = dict(os.environ, MXFS_TEST_CRASH=mode)
+        if mode == "grow":
+            r = subprocess.run([BIN, "grow", p, "96M"], capture_output=True, env=env, cwd=WORK, timeout=120)
+        else:
+            r = subprocess.run([BIN, "put", p, wf("win-new.txt", b"new-content-longer\n"), "/target"],
+                               capture_output=True, env=env, cwd=WORK, timeout=120)
+        assert r.returncode != 0, f"{mode} 注入没有生效"
+        got = mx("cat", p, "/target").stdout
+        assert got == b"old-content\n", f"{mode} 掉电后内容变成 {got!r}（必须保住旧的完整内容）"
+        out = mx("fsck", p).stdout.decode()
+        assert "健康" in out, f"{mode} 掉电后 fsck 不健康: {out}"
+        mx("ls", p, "/")
+
+
+@case("dav", "同一路径 8 路并发写：读到的必须是完整某一路，不许半截拼接")
+def _():
+    import threading
+    p = img("dav-race.mxfs", size="64M")
+    srv = dav(p)
+    payloads = {i: bytes([65 + i]) * (200000 + i * 1000) for i in range(8)}
+    errs = []
+    try:
+        def putter(i):
+            for _ in range(3):
+                st, _, _ = srv.req("PUT", "/same.bin", body=payloads[i])
+                if st not in (201, 204):
+                    errs.append(f"PUT {i} -> {st}")
+        ts = [threading.Thread(target=putter, args=(i,)) for i in range(8)]
+        [t.start() for t in ts]
+        # 写的同时不停读：任何一次读到的内容都必须是某个完整 payload
+        for _ in range(60):
+            st, data, _ = srv.req("GET", "/same.bin")
+            if st == 404:
+                continue
+            if st != 200:
+                errs.append(f"GET -> {st}")
+                continue
+            if data not in payloads.values():
+                errs.append(f"读到半截内容 {len(data)} 字节")
+        [t.join() for t in ts]
+    finally:
+        srv.close()
+    assert not errs, f"并发写同路径出问题: {errs[:3]}"
+    mx("fsck", p)
+
+
+@case("misc", "坏 UTF-8 名字：导入不崩、导出转义成 %XX 不丢名字")
+def _():
+    p = img("badutf.mxfs")
+    src = os.path.join(WORK, "badutf-src")
+    os.makedirs(src, exist_ok=True)
+    bad = b"\xff\xfe bad.txt".decode("utf-8", "surrogateescape")
+    with open(os.path.join(src, bad), "wb") as f:
+        f.write(b"x")
+    mx("import", p, src, "/")
+    out = os.path.join(WORK, "badutf-out")
+    mx("export", p, out, "--portable")
+    names = os.listdir(out)
+    assert any(n.startswith("%FF%FE") for n in names), f"导出后名字不对: {names}"
+
 
 GROUPS = set(sys.argv[1:])
 

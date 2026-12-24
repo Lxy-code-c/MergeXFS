@@ -197,6 +197,22 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 			}
 		}
 	}
+	// 设备比超级块大：上次 grow 恰好死在"镜像文件已扩容、超级块还没写"的窗口里。
+	// 不认下来的话，df 会拿设备大小当容量（比真正可用的多），而 grow 又会说
+	// "目标不大于当前"，这个卷就永远扩不回去了。新块一定没被用过，认领是安全的。
+	if dev.NumBlocks() > fs.sup.TotalBlocks {
+		if fs.ro {
+			fs.roReason = fmt.Sprintf("镜像文件 %d 块比超级块 %d 块大（上次扩容没写完），只读打开；写一次 fsck --repair 或重新 grow 可认领",
+				dev.NumBlocks(), fs.sup.TotalBlocks)
+		} else {
+			fs.sup.TotalBlocks = dev.NumBlocks()
+			fs.sup.Gen++
+			if err := fs.writeSuper(); err == nil {
+				_ = fs.dev.Sync()
+			}
+		}
+	}
+	fs.used = newBitset(fs.sup.TotalBlocks)
 	fs.tree = newTreeOn(fs)
 	tr, err := btree.Open(fs, fs.sup.RootPtr)
 	if err != nil {
@@ -284,6 +300,11 @@ func (tx *Txn) Commit() error {
 		return tx.deny
 	}
 
+	// 测试注入（data）：数据块与索引都写完了、但新根还没被任何地方引用。
+	// 真实掉电在这一瞬间的后果是"改动整体消失、块被漏掉"，绝不能是"旧文件被写坏"。
+	if os.Getenv("MXFS_TEST_CRASH") == "data" {
+		os.Exit(96)
+	}
 	root, err := fs.tree.Commit(fs)
 	if err != nil {
 		// 提交失败（多半是空间不足）：把内存树退回已提交根，
@@ -296,6 +317,10 @@ func (tx *Txn) Commit() error {
 		_ = fs.tree.SetRoot(fs.sup.RootPtr)
 		fs.releaseAllocated()
 		return err
+	}
+	// 测试注入（tree）：新树已落盘但日志/超级块都还没写。此时卷必须还是旧样子。
+	if os.Getenv("MXFS_TEST_CRASH") == "tree" {
+		os.Exit(95)
 	}
 	// 组装"下一代的超级块"，先写进事务日志并落盘。
 	// 顺序保证：数据块已落盘 → 日志写明去向 → 再改真正的超级块。
@@ -624,7 +649,7 @@ func (fs *FS) Grow(nblk uint64) error {
 		return fmt.Errorf("设备只有 %d 块，无法扩到 %d（请先扩容镜像文件）", fs.dev.NumBlocks(), nblk)
 	}
 	if nblk <= fs.sup.TotalBlocks {
-		return fmt.Errorf("目标大小 %d 不大于当前 %d", nblk, fs.sup.TotalBlocks)
+		return fmt.Errorf("目标大小 %d 块不大于当前 %d 块（grow 只能变大）", nblk, fs.sup.TotalBlocks)
 	}
 	old := fs.sup.TotalBlocks
 	fs.sup.TotalBlocks = nblk
@@ -634,6 +659,11 @@ func (fs *FS) Grow(nblk uint64) error {
 	}
 	fs.rebuildFree()
 	fs.sup.Gen++
+	// 测试注入（grow）：镜像文件已经变大、超级块还是旧的。
+	// 掉电在这一刻必须表现为"卷还是原来大小、能正常读写"，而不是半个新尺寸。
+	if os.Getenv("MXFS_TEST_CRASH") == "grow" {
+		os.Exit(94)
+	}
 	if err := fs.writeSuper(); err != nil {
 		return err
 	}

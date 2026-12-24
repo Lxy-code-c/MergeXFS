@@ -30,6 +30,7 @@ var (
 	ErrIsDir     = errors.New("是目录")
 	ErrIsSymlink = errors.New("是符号链接")
 	ErrNotEmpty  = errors.New("目录非空")
+	ErrTooBig    = errors.New("文件太大，无法定格读取")
 	ErrNoSpace   = errors.New("空间不足")
 	ErrInvalid   = errors.New("参数无效")
 	ErrCorrupt   = errors.New("文件系统损坏")
