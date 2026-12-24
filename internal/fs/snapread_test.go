@@ -110,3 +110,32 @@ func TestSnapReaderPinnedAcrossGC(t *testing.T) {
 		t.Fatalf("定格读取被破坏：首个差异在偏移 %d（块号 %d），读到 %q", idx, idx/4048, got[idx:idx+8])
 	}
 }
+
+// Close 之后必须松手：钉住的块要能重新被 GC 回收，否则一次下载漏掉 Close
+// 就把那批块永久占住（对 4 GiB 文件等于整卷漏空间）。
+func TestSnapReaderUnpinAfterClose(t *testing.T) {
+	f, _ := mkfsMem(t, 512, FormatOptions{})
+	if err := f.WriteFile("/f", bytes.Repeat([]byte("x"), 100000)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := f.OpenSnap("/f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.WriteFile("/f", []byte("short")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.GC(); err != nil {
+		t.Fatal(err)
+	}
+	pinned := f.used.count()
+	if err := snap.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.GC(); err != nil {
+		t.Fatal(err)
+	}
+	if after := f.used.count(); after >= pinned {
+		t.Fatalf("Close 之后块没被回收：%d -> %d", pinned, after)
+	}
+}
