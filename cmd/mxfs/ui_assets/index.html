@@ -252,6 +252,7 @@ pre.report{margin:0;background:var(--card);border:1px solid var(--line);border-r
         <button id="btnGC">🧹 回收空间</button>
         <button id="btnRekey">🔑 换口令</button>
         <button id="btnGrow">📈 扩容</button>
+        <button id="btnQuit">⏻ 退出 Studio</button>
       </div>
     </div>
     <div style="font-size:11px;color:var(--dim);padding:0 8px" id="footInfo"></div>
@@ -1006,6 +1007,18 @@ const doGrow = ()=>{
 };
 $("btnGrow").onclick = doGrow;
 
+// GUI 版 exe 没有控制台窗口可关，界面里必须能自己停服务（否则只能去任务管理器杀）。
+const doQuit = ()=>{
+  if(!confirm("退出 MergeXFS Studio？服务会停止，卷会被安全关闭，浏览器里这个页面随之失效。")) return;
+  postJSON("/api/shutdown",{})
+    .then(()=>{
+      document.body.innerHTML = '<div style="padding:48px;font:16px/1.8 system-ui;color:#888">'
+        + '已退出。可以关掉这个页面了；要再用请重新双击 MergeXFS Studio。</div>';
+    })
+    .catch(e=>toast(e.message,"bad"));
+};
+$("btnQuit").onclick = doQuit;
+
 const doNewSnap = ()=>{
   const name = prompt("快照名字（可以留空）：","");
   if(name===null) return;
@@ -1029,6 +1042,7 @@ $("btnMore").onclick = ()=>{
       <button class="btn" id="mRekey">🔑 换口令</button>
       <button class="btn" id="mGrow">📈 扩容</button>
       <button class="btn" id="mAPFS">🍎 APFS 磁盘</button>
+      <button class="btn danger" id="mQuit">⏻ 退出 Studio</button>
     </div>
     <div class="hint" style="margin:14px 0 8px">快照</div>
     <div class="snaplist" id="mSnaps"></div>`);
@@ -1042,6 +1056,7 @@ $("btnMore").onclick = ()=>{
   $("mRekey").onclick = ()=>{ $("modal").classList.remove("show"); doRekey(); };
   $("mGrow").onclick = ()=>{ $("modal").classList.remove("show"); doGrow(); };
   $("mAPFS").onclick = ()=>{ $("modal").classList.remove("show"); openAPFS(); };
+  $("mQuit").onclick = ()=>{ $("modal").classList.remove("show"); doQuit(); };
 };
 
 /* ---------- APFS 只读浏览（合并 apfslens） ---------- */

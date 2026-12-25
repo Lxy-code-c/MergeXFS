@@ -67,7 +67,16 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
 // version 由构建脚本注入（-X main.version=...），源码直接运行时为 dev。
 var version = "dev"
 
+// bootStudio 由构建脚本注入（-X main.bootStudio=1）：专供 Windows 的 GUI 子系统版本
+// "MergeXFS Studio.exe" 用——那种 exe 没有控制台，不能走"是不是终端"的判断，
+// 一启动就必须直接开界面，出错也只能写日志 + 弹窗，不能只往 stderr 打印。
+var bootStudio = ""
+
 func main() {
+	if bootStudio == "1" {
+		fatalGUI(runStudioHeadless())
+		return
+	}
 	if len(os.Args) < 2 {
 		// 双击 mxfs.exe（或直接敲 mxfs）时：如果人在终端前面，就直接开 Studio；
 		// 没人交互（脚本、管道、CI）就老老实实打印帮助，别挂在那儿等。

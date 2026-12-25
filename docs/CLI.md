@@ -46,6 +46,7 @@ mxfs ui disk.mxfs --addr 0.0.0.0:8388 --user me --http-pass 强口令   # 局域
 ```
 
 Windows 上双击 `mxfs.exe` 就是这个效果：不带参数运行会直接开界面（不是终端时仍打印帮助，不会挂住）。
+想双击不弹黑窗就用同目录的 `MergeXFS-Studio.exe`（GUI 子系统版，同一个程序，见 [UI.md](UI.md)）。
 
 ## 读 Mac 的 APFS 盘
 

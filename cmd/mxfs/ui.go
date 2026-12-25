@@ -13,6 +13,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -57,6 +58,10 @@ type uiServer struct {
 	hosts    map[string]bool // 允许的 Host（防 DNS rebinding）
 	port     string
 	wildcard bool
+
+	// shutdown 由 cmdUI 注入：GUI 版本的 exe 没有控制台可关，
+	// 界面上必须能自己把服务停掉（否则只能去任务管理器里杀进程）。
+	shutdown func()
 
 	// APFS 只读浏览：同一时刻只开一个容器，换盘时先关旧的。
 	apfsMu   sync.Mutex
@@ -218,6 +223,11 @@ func cmdUI(args []string) error {
 	// 白名单必须用"真正监听的地址"来算：--addr 127.0.0.1:0 让系统挑端口时，
 	// 拿参数里的 :0 去比 Host 会把所有请求都挡成 403（审计抓到的就是这个）。
 	s.setHosts(ln.Addr().String(), addr)
+	s.shutdown = func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	}
 	url := fmt.Sprintf("http://%s/", browsableAddr(ln.Addr().String(), s.port))
 	fmt.Printf("MergeXFS Studio 已启动：%s\n", url)
 	fmt.Printf("  镜像: %s（%s）\n", imgPath, volumeDesc(vfs))
@@ -368,6 +378,7 @@ func (s *uiServer) routes() http.Handler {
 	mux.HandleFunc("/api/gc", s.apiGC)
 	mux.HandleFunc("/api/rekey", s.apiRekey)
 	mux.HandleFunc("/api/grow", s.apiGrow)
+	mux.HandleFunc("/api/shutdown", s.apiShutdown)
 	return s.wrap(mux)
 }
 
@@ -939,6 +950,39 @@ func (s *uiServer) apiGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "freed": freed, "message": fmt.Sprintf("回收了 %d 个块（%s）", freed, humanBytes(int64(freed)*disk.BlockSize))})
+}
+
+// apiShutdown 停掉 Studio 服务（GUI 版 exe 没控制台可关，只能靠它退出）。
+// 只对回环开放：局域网共享时不让远端把服务关掉。
+func (s *uiServer) apiShutdown(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		fail(w, http.StatusMethodNotAllowed, errors.New("只能用 POST"))
+		return
+	}
+	if !isLoopbackAddr(r.RemoteAddr) {
+		fail(w, http.StatusForbidden, errors.New("只允许本机关闭服务"))
+		return
+	}
+	if s.shutdown == nil {
+		fail(w, http.StatusNotImplemented, errors.New("这个入口不支持关闭"))
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "message": "服务正在关闭，卷已安全关闭"})
+	go func() {
+		// 先把这段响应发出去，再关；否则浏览器只看到连接被断开。
+		time.Sleep(150 * time.Millisecond)
+		s.shutdown()
+	}()
+}
+
+// isLoopbackAddr 判断对端是不是本机（127.0.0.1 / ::1）。
+func isLoopbackAddr(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *uiServer) apiRekey(w http.ResponseWriter, r *http.Request) {

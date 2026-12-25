@@ -15,6 +15,17 @@ for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 wi
     go build -trimpath -ldflags "-s -w -X main.version=$VERSION" \
     -o "$OUT/$name$ext" ./cmd/mxfs
 done
+# Windows 另出一个"常规 exe"：GUI 子系统（双击不弹黑窗）、带图标、一启动直接开 Studio。
+# 跟命令行版同一个源码，只是链接参数不同：-H=windowsgui 决定子系统，bootStudio=1 让它
+# 不靠"有没有终端"来判断（GUI 版本根本没有控制台）。
+for arch in amd64 arm64; do
+  echo "编译 MergeXFS-Studio-$arch.exe (v$VERSION, GUI 子系统)"
+  GOOS=windows GOARCH=$arch CGO_ENABLED=0 \
+    go build -trimpath \
+    -ldflags "-s -w -H=windowsgui -X main.version=$VERSION -X main.bootStudio=1" \
+    -o "$OUT/MergeXFS-Studio-$arch.exe" ./cmd/mxfs
+done
+
 # 校验和随产物一起发，下载后可直接核对
 ( cd "$OUT" && { command -v sha256sum >/dev/null && sha256sum mxfs-* || shasum -a 256 mxfs-*; } > SHA256SUMS )
 echo "--- 产物 ---"

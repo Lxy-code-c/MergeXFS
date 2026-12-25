@@ -1801,6 +1801,30 @@ def _():
         srv.close()
 
 
+@case("ui", "图形界面：退出 Studio 真的停服务，卷安全关闭且再打开健康")
+def _():
+    import time
+    p = img("ui11.mxfs")
+    srv = ui(p)
+    srv.json("POST", "/api/mkdir", {"path": "/keep"})
+    assert srv.put("/keep", "a.txt", b"still here") == 200
+    st, out = srv.json("POST", "/api/shutdown", {})
+    assert st == 200 and out.get("ok"), f"关闭接口: {st} {out}"
+    # 进程必须自己退出（GUI 版没有控制台可关，只能靠这个）
+    gone = False
+    for _i in range(50):
+        if srv.p.poll() is not None:
+            gone = True
+            break
+        time.sleep(0.1)
+    assert gone, "调了 /api/shutdown 但进程还在跑"
+    srv.p.stdout.close()
+    srv.p.stderr.close()
+    # 卷必须干净：重开后内容还在、fsck 健康
+    assert b"a.txt" in mx("ls", p, "/keep").stdout
+    mx("fsck", p)
+
+
 @case("ui", "图形界面：APFS 面板能打开 dmg、列目录、导入文件（内容按字节一致）")
 def _():
     import hashlib

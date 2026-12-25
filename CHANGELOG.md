@@ -1,5 +1,33 @@
 # 版本记录
 
+## v0.1.24 — 常规 exe：GUI 子系统、带图标、双击不弹黑窗，界面里能退出
+
+用户要"常规 exe"：不要一个敲命令的黑框，要像个正常 Windows 应用——双击就开、任务栏有图标、
+关得掉。这一版就是这件事，外加一个必须顺手补上的缺口。
+
+### 新增 `MergeXFS-Studio.exe`（GUI 版）
+
+- 和 `mxfs.exe` **同一份源码**，只换链接参数：`-H=windowsgui` 把 PE 子系统从 CONSOLE(3) 改成 GUI(2)，
+  双击**不再弹黑窗**；`-X main.bootStudio=1` 注入一个启动开关，让它不靠"有没有终端"来判断——
+  GUI 版根本没有控制台，`os.Stdin` 判断会把它判成非交互而直接打印帮助退出。
+- **带图标**：`cmd/mxfs/rsrc_windows_{amd64,arm64}.syso`（由 `github.com/akavel/rsrc` 从 `.ico` 生成，
+  多尺寸 16/24/32/48/64/128/256），链接后 PE 里有 `.rsrc` 节，资源管理器/任务栏/桌面快捷方式都显示 M 标。
+- **出错不能说"没反应"**：GUI 版把错误写进 `%LOCALAPPDATA%\MergeXFS\studio.log` 并弹一个
+  Windows 原生消息框（`user32!MessageBoxW`，纯 syscall 不引 cgo），告诉你日志在哪。
+- 两个 exe 都在 `dist/`：`MergeXFS-Studio-{amd64,arm64}.exe`（GUI）与 `mxfs-windows-{amd64,arm64}.exe`（命令行）。
+
+### 新增 `POST /api/shutdown` 与界面里的「⏻ 退出 Studio」
+
+GUI 版没有控制台可关，原来只能去任务管理器杀进程——那不是"常规应用"。
+现在左侧「维护」末尾（手机宽度在 `⋯` 面板里）有一个退出项：二次确认 → 调接口 →
+服务 `Shutdown`、卷正常 `Close`，页面显示"已退出"。接口只接受**本机回环**的 POST（局域网共享时远端关不掉）。
+
+### 其它
+
+- `packaging/MergeXFS Studio.cmd` 删掉（GUI exe 不再需要它）。
+- `packaging/创建桌面图标.ps1` 优先指向 GUI 版，并把 `IconLocation` 指到 exe 自带图标。
+- 新增审计项（`ui` 组 +1，共 97 项）：调退出接口后**进程必须自己退出**、重开卷内容还在、`fsck` 健康。
+
 ## v0.1.23 — 写小文件不再假报"空间不足"
 
 这一版只有一个主题：**把 v0.1.22 交付后自己压测时撞出来的一个真 bug 修掉。**

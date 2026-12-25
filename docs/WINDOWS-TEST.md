@@ -1,4 +1,4 @@
-# Windows 真机验收清单（v0.1.22 起，也适用于 v0.1.23）
+# Windows 真机验收清单（v0.1.24）
 
 这份清单只做一件事：在真实 Windows 11 上把「双击就能用的文件管理器」和「读 Mac 的 APFS 盘」验一遍。
 每步都有**预期**。不符合就把该步的命令和完整报错贴回来，不用自己判断是不是 bug。
@@ -19,15 +19,18 @@ Get-FileHash .\mxfs-windows-amd64.exe -Algorithm SHA256
 
 ## 1. 双击就开（30 秒，本轮新能力）
 
-在资源管理器里**直接双击** `mxfs-windows-amd64.exe`。
+在资源管理器里**直接双击** `MergeXFS-Studio.exe`。
 
 预期：
 
-- 弹出一个黑色控制台窗口，打印 `MergeXFS Studio 启动中……` 和默认卷路径 `C:\Users\<你>\MergeXFS\studio.mxfs`（不存在就当场新建 256 MiB）；
-- 浏览器自动打开 `http://127.0.0.1:8388/`，看到文件列表界面；
-- **不要关那个控制台窗口**——关掉服务就停了。
+- **不弹黑窗**（GUI 子系统），浏览器自动打开 `http://127.0.0.1:8388/`，看到文件列表界面；
+- 任务栏 / 任务管理器里能看到一个带 M 图标的 `MergeXFS-Studio.exe`；
+- 默认卷在 `C:\Users\<你>\MergeXFS\studio.mxfs`，第一次自动新建 256 MiB。
 
-新建的卷在 `%USERPROFILE%\MergeXFS\studio.mxfs`；想换位置就在命令行里指定（见第 8 步）。
+**怎么退出**：界面左侧「维护」最下面 `⏻ 退出 Studio` → 确认 → 服务停、卷安全关闭（窄窗口在 `⋯` 面板里）。
+如果启动失败（端口被占、卷损坏等），会弹一个消息框写原因，日志在 `%LOCALAPPDATA%\MergeXFS\studio.log`。
+
+想要黑窗版（能看启动日志）就双击 `mxfs.exe`——它是同一个程序的控制台构建，不给参数也会直接开界面。
 
 ## 2. 大目录不卡（虚拟滚动，本轮新能力）
 
@@ -195,7 +198,7 @@ $d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
 
 | 步骤 | 结果 | 备注（耗时/报错原文） |
 |---|---|---|
-| 1 双击就开 | | |
+| 1 双击就开（无黑窗）+ 退出 | | |
 | 2 2 万文件不卡 | | |
 | 3 多选批量 | | |
 | 4 整卷搜索 | | |
@@ -209,5 +212,5 @@ $d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
 ## 已知边界（省得当成 bug）
 
 - **APFS 只读**，且**读不了 FileVault 加密卷**（本版本不带解锁模块）。
-- `packaging\MergeXFS Studio.cmd` 与 `创建桌面图标.ps1` 首次运行可能撞 PowerShell 执行策略，用 `powershell -ExecutionPolicy Bypass -File .\创建桌面图标.ps1` 即可。
+- `创建桌面图标.ps1` 首次运行可能撞 PowerShell 执行策略，用 `powershell -ExecutionPolicy Bypass -File .\创建桌面图标.ps1` 即可。
 - 默认卷 256 MiB 只是试用手感；要更大就 `ui .\x.mxfs --create --size 8G`。

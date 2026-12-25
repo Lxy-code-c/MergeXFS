@@ -21,10 +21,19 @@ mxfs ui disk.mxfs --addr 0.0.0.0:8388 --user me --http-pass 强口令   # 局域
 | `--user` / `--http-pass` | 空 | HTTP 基本认证。对外监听时必须成对给 |
 | `--no-open` | 关 | 不自动调起浏览器 |
 
-**Windows 上双击就能用**：`mxfs.exe` 不带任何参数运行（双击即如此）会直接开 Studio，
-卷落在 `%USERPROFILE%\MergeXFS\studio.mxfs`，第一次自动新建。压缩包里还带
-`packaging/MergeXFS Studio.cmd`（找不到 exe 时给提示）和 `packaging/创建桌面图标.ps1`（在桌面放快捷方式）。
-不是交互式终端时（脚本、管道、CI），不带参数运行仍然只打印帮助，不会挂住。
+**Windows 上有两个 exe，同一个源码、链接参数不同：**
+
+| 文件 | 子系统 | 双击后的样子 | 用途 |
+|---|---|---|---|
+| `MergeXFS-Studio.exe` | GUI（`-H=windowsgui`） | **不弹黑窗**，直接开浏览器界面，带图标 | 日常当应用用；出错写日志 + 弹消息框 |
+| `mxfs.exe` | 控制台 | 一个黑窗打印启动信息和地址 | 敲命令、看日志、脚本里用 |
+
+两个都会把卷落在 `%USERPROFILE%\MergeXFS\studio.mxfs`（第一次自动新建 256 MiB）。
+GUI 版没有控制台可以关，所以界面左侧「维护」里有一个 **⏻ 退出 Studio**（手机宽度在 `⋯` 面板里），
+点了会安全关闭卷并停服务；日志在 `%LOCALAPPDATA%\MergeXFS\studio.log`。
+`packaging/创建桌面图标.ps1` 会在桌面放一个指向 GUI 版的快捷方式。
+
+不是交互式终端时（脚本、管道、CI），`mxfs.exe` 不带参数运行仍然只打印帮助，不会挂住。
 
 启动后终端会打印实际地址、容量、代次、树高。关掉终端（或 `Ctrl+C`）服务就停，卷正常关闭。
 
@@ -109,7 +118,7 @@ mxfs ui disk.mxfs --addr 0.0.0.0:8388 --user me --http-pass 强口令   # 局域
 | 405 | 用 GET 打写接口 |
 | 409 | 同名冲突、目录非空、扩容变小 |
 | 415 | Content-Type 不认识 |
-| 507 | 空间不足 |
+| 507 | 空间不足（写时复制的旧节点占满了；事务开始前会自动回收一次，仍不够就 `gc` 或 `grow`） |
 
 ---
 
