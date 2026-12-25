@@ -135,7 +135,10 @@ printf 'SECRET-PAYLOAD' > tiny.bin
 [ "$(cat tiny.out)" = "SECRET" ] || fail "截断到 6 字节后内容不对"
 before=$(used_kib disk.mxfs)
 "$MXFS" truncate disk.mxfs /tiny 1M >/dev/null
-"$MXFS" stat disk.mxfs /tiny | grep -q 1048576 || fail "扩展后大小不是 1 MiB"
+# 注意：这里不能写 `... | grep -q`。grep -q 命中就退出，生产者会收到 EPIPE(141)，
+# 在 set -o pipefail 下整条管道算失败 —— 断言明明成立也会红，属于间歇性假失败。
+TINY_STAT=$("$MXFS" stat disk.mxfs /tiny)
+[[ $TINY_STAT == *1048576* ]] || fail "扩展后大小不是 1 MiB"
 after=$(used_kib disk.mxfs)
 [ $((after - before)) -le 8 ] || fail "稀疏扩展多占了 $((after - before)) KiB"
 "$MXFS" truncate disk.mxfs /tiny 1000000 >/dev/null

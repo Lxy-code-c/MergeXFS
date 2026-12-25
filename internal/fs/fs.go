@@ -323,6 +323,10 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 	return fs, nil
 }
 
+// ReadOnly 返回"是否只读打开"以及原因（可写时原因为空串）。
+// 图形界面/CLI 需要如实告诉用户"为什么我改不动"，而不是一律显示可写。
+func (fs *FS) ReadOnly() (bool, string) { return fs.ro, fs.roReason }
+
 // RecoverNote 返回打开时的代次回退说明（没回退则为空串）。
 func (fs *FS) RecoverNote() string { return fs.recoverNote }
 

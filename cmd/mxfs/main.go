@@ -47,6 +47,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs fsck <镜像> [--repair]
   mxfs gc   <镜像>
   mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
+  mxfs ui   <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--no-open]   # 图形界面
   mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]
   mxfs grow <镜像> <新大小>
   mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]
@@ -130,6 +131,8 @@ func main() {
 		err = cmdGrow(args)
 	case "rekey":
 		err = cmdRekey(args)
+	case "ui":
+		err = cmdUI(args)
 	case "export":
 		err = withFS(args, cmdExport)
 	case "import":

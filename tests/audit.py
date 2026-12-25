@@ -1532,11 +1532,189 @@ def _():
     mx("fsck", p)
 
 
+
+class ui:
+    """起一个 mxfs ui（图形界面）服务，用标准库直接说 HTTP 话。"""
+
+    def __init__(self, image, *args):
+        import re
+        self.p = subprocess.Popen([BIN, "ui", image, "--addr", "127.0.0.1:0", "--no-open", *args],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        line = self.p.stdout.readline()
+        m = re.search(r"http://127\.0\.0\.1:(\d+)/", line)
+        assert m, f"ui 没报出端口: {line!r}"
+        self.port = int(m.group(1))
+
+    def req(self, method, path, body=None, headers=None):
+        import http.client
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        h = dict(headers or {})
+        c.request(method, path, body=body, headers=h)
+        r = c.getresponse()
+        data = r.read()
+        c.close()
+        return r.status, data, r
+
+    def json(self, method, path, obj=None, headers=None):
+        import json as _json
+        h = dict(headers or {})
+        body = None
+        if obj is not None:
+            body = _json.dumps(obj).encode()
+            h["Content-Type"] = "application/json"
+        st, data, _ = self.req(method, path, body, h)
+        try:
+            return st, _json.loads(data)
+        except Exception:
+            return st, {"_raw": data.decode(errors="replace")}
+
+    def put(self, dirpath, name, data):
+        import urllib.parse as up
+        st, _, _ = self.req("POST", "/api/upload?dir=%s&name=%s" % (up.quote(dirpath), up.quote(name)),
+                            body=data, headers={"Content-Type": "application/octet-stream"})
+        return st
+
+    def close(self):
+        self.p.terminate()
+        try:
+            self.p.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.p.kill()
+        self.p.stdout.close()
+        self.p.stderr.close()
+
+
+@case("ui", "图形界面：上传/下载/列目录，中文与空格文件名都不出错")
+def _():
+    p = img("ui1.mxfs")
+    srv = ui(p)
+    try:
+        import urllib.parse as up
+        st, data, _ = srv.req("POST", "/api/upload?dir=/&name=%s" % up.quote("报告 2026.txt"),
+                              body="界面写入".encode(), headers={"Content-Type": "application/octet-stream"})
+        assert st == 200, f"上传返回 {st}"
+        st, body, resp = srv.req("GET", "/api/download?path=" + up.quote("/报告 2026.txt"))
+        assert st == 200 and body.decode() == "界面写入", f"下载内容不对: {st} {body[:40]}"
+        assert "filename*=UTF-8''" in (resp.getheader("Content-Disposition") or ""), "中文文件名没做 RFC5987 编码"
+        st, out = srv.json("GET", "/api/ls?path=/")
+        names = [e["name"] for e in out["entries"]]
+        assert names == ["报告 2026.txt"], f"列目录不对: {names}"
+    finally:
+        srv.close()
+
+
+@case("ui", "图形界面：错误都带正确状态码（409 冲突 / 400 删根 / 404 穿越）")
+def _():
+    p = img("ui2.mxfs")
+    srv = ui(p)
+    try:
+        import urllib.parse as up
+        srv.put("/", "a.txt", b"AAA")
+        srv.put("/", "b.txt", b"BBB")
+        st, _ = srv.json("POST", "/api/rename", {"from": "/a.txt", "to": "/b.txt"})
+        assert st == 409, f"改名冲突应 409，实际 {st}"
+        st, body, _ = srv.req("GET", "/api/download?path=" + up.quote("/b.txt"))
+        assert body == b"BBB", "改名冲突时把目标文件覆盖了"
+        st, _ = srv.json("POST", "/api/delete", {"path": "/", "recursive": True})
+        assert st == 400, f"删根应 400，实际 {st}"
+        st, _, _ = srv.req("GET", "/api/download?path=" + up.quote("/../../etc/passwd"))
+        assert st == 404, f"路径穿越应 404，实际 {st}"
+        st, _ = srv.json("POST", "/api/snap", {"action": "rollback", "id": 42})
+        assert st == 404, f"回滚不存在的快照应 404，实际 {st}"
+    finally:
+        srv.close()
+
+
+@case("ui", "图形界面：跨站 Origin 与 DNS rebinding Host 都被挡，GET 不能写")
+def _():
+    p = img("ui3.mxfs")
+    srv = ui(p)
+    try:
+        st, _ = srv.json("POST", "/api/mkdir", {"path": "/x"}, headers={"Origin": "http://evil.example"})
+        assert st == 403, f"跨站 Origin 应 403，实际 {st}"
+        st, _, _ = srv.req("GET", "/api/info", headers={"Host": "evil.example"})
+        assert st == 403, f"坏 Host 应 403，实际 {st}"
+        st, _, _ = srv.req("GET", "/api/upload?dir=/&name=x")
+        assert st == 405, f"GET 写接口应 405，实际 {st}"
+    finally:
+        srv.close()
+
+
+@case("ui", "图形界面：快照创建/回滚/删除，回滚后文件真的回到旧版")
+def _():
+    p = img("ui4.mxfs")
+    srv = ui(p)
+    try:
+        import urllib.parse as up
+        srv.put("/", "v.txt", "第一版".encode())
+        st, out = srv.json("POST", "/api/snap", {"action": "create", "name": "起点"})
+        assert st == 200, f"建快照失败 {st}: {out}"
+        srv.put("/", "v.txt", "第二版".encode())
+        st, out = srv.json("POST", "/api/snap", {"action": "rollback", "id": 1})
+        assert st == 200, f"回滚失败 {st}: {out}"
+        st, body, _ = srv.req("GET", "/api/download?path=" + up.quote("/v.txt"))
+        assert body.decode() == "第一版", f"回滚后内容不对: {body[:30]}"
+        st, out = srv.json("GET", "/api/snaps")
+        assert len(out["snapshots"]) == 1, "回滚把快照账本也改了"
+        st, out = srv.json("POST", "/api/snap", {"action": "delete", "id": 1})
+        assert st == 200, f"删快照失败 {st}"
+    finally:
+        srv.close()
+
+
+@case("ui", "图形界面：只读打开时读得到、写全拒（403）")
+def _():
+    p = img("ui5.mxfs")
+    srv = ui(p, "--ro")
+    try:
+        st, out = srv.json("GET", "/api/info")
+        assert st == 200 and out["info"]["readOnly"] is True, f"只读标记不对: {st} {out}"
+        assert out["info"]["roReason"], "只读没给原因"
+        st, _ = srv.json("POST", "/api/mkdir", {"path": "/x"})
+        assert st == 403, f"只读卷建目录应 403，实际 {st}"
+    finally:
+        srv.close()
+
+
+@case("ui", "图形界面：8 个线程同时上传不同文件，全部落盘且内容正确")
+def _():
+    p = img("ui6.mxfs", size="32M")
+    srv = ui(p)
+    try:
+        import threading
+        import urllib.parse as up
+        errs = []
+
+        def worker(i):
+            try:
+                data = ("payload-%03d-" % i).encode() * 512  # 约 6 KiB
+                st = srv.put("/", f"c{i}.bin", data)
+                if st != 200:
+                    errs.append(f"#{i} 上传返回 {st}")
+                    return
+                st, body, _ = srv.req("GET", "/api/download?path=" + up.quote(f"/c{i}.bin"))
+                if body != data:
+                    errs.append(f"#{i} 内容不一致（{len(body)} vs {len(data)}）")
+            except Exception as e:  # noqa: BLE001
+                errs.append(f"#{i} {e}")
+
+        ts = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        assert not errs, "; ".join(errs[:3])
+        st, out = srv.json("GET", "/api/ls?path=/")
+        assert len(out["entries"]) == 8, f"应有 8 个文件，实际 {len(out['entries'])}"
+    finally:
+        srv.close()
+
+
 GROUPS = set(sys.argv[1:])
 
 
 def main():
-    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross", "ux", "dav"]
+    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross", "ux", "dav", "ui"]
     fails = 0
     for g in order:
         rows = [r for r in results if r[0] == g]

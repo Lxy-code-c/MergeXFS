@@ -8,7 +8,8 @@
 
 **一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容 + 事务日志，Linux / macOS / Windows 同一套格式、同一套实现。**
 
-- 代码量：约 10.2k 行 Go（核心 3 个包 6.8k + 命令行/WebDAV/FUSE 适配层 3.4k），96 个测试用例 + 12 步端到端演练 + 82 项行为审计 + 随机压测 + kill -9 断电演练，零第三方依赖（FUSE 适配层除外）
+- 代码量：约 11.2k 行 Go（核心 3 个包 6.8k + 命令行/WebDAV/FUSE/图形界面适配层 4.4k）+ 726 行内嵌前端，107 个测试用例 + 12 步端到端演练 + 88 项行为审计 + 随机压测 + kill -9 断电演练，零第三方依赖（FUSE 适配层除外）
+- **自带图形界面**：`mxfs ui disk.mxfs` 直接在浏览器里开一个文件管理器（拖拽上传、预览、快照、体检、扩容都在里面），界面用 `go:embed` 打进二进制，不联网、不装 Electron、不引 CDN，拷到 U 盘就能用
 - 实测：顺序写 21–51 MiB/s、顺序读 285–773 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
 - 大文件不吃内存：读写在 CLI 侧是流式的，190 MiB 文件导入时峰值内存 33 MB
 - 崩溃一致性：数据块 → **事务日志** → 超级块，掉电卡在中间也能在下次打开时按日志补齐；用"按写操作前缀重放"对每个掉电点验证，外加 `kill -9` 真实断电演练
@@ -41,7 +42,7 @@ $ mxfs put disk.mxfs 备份.tar /backup/2026.tar
 | 磁盘格式 | 一份带版本号的公开规范（见 `docs/FORMAT.md`） | 任何系统都能实现读者/写者 |
 | 实现 | 纯用户态库 + CLI（`internal/fs`） | 6 个平台交叉编译，零特权即可读写 |
 | 挂载 | 可选 FUSE 适配层（`-tags fuse`） | Linux/macOS 当普通盘用 |
-| 无 FUSE 环境 | `mxfs export` 投影成普通目录；`mxfs webdav` 当网络盘 | Windows 无需 WinFsp 也能拿到全部内容；也能直接挂成盘符 |
+| 无 FUSE 环境 | `mxfs export` 投影成普通目录；`mxfs webdav` 当网络盘；`mxfs ui` 开图形界面 | Windows 无需 WinFsp 也能拿到全部内容；也能直接挂成盘符，或用浏览器点 |
 
 代价是：内核态性能拿不到（页缓存直通、零拷贝都要绕），换来的是"一份数据，处处可读"。这是有意的取舍，不是能力缺失。
 
@@ -54,6 +55,7 @@ $ mxfs put disk.mxfs 备份.tar /backup/2026.tar
 | 能力 | MergeXFS | NTFS | ext4 | XFS | APFS | Btrfs | ZFS | exFAT/FAT32 |
 |---|---|---|---|---|---|---|---|---|
 | 跨系统读取（Win/mac/Linux 原生） | ✅ 同一 CLI | 部分（mac 只读） | ❌ | ❌ | ❌ | ❌ | ❌ | ✅ |
+| 自带图形界面（不装驱动/不挂载） | ✅ `mxfs ui` | ✅ 资源管理器 | ❌ 靠第三方 | ❌ | ✅ Finder | ❌ | ❌ | ✅ 各系统原生认 |
 | 写时复制（CoW） | ✅ | ❌ | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ |
 | 快照 | ✅ O(1) | 有限（VSS） | ❌ | ❌（reflink） | ✅ | ✅ | ✅ | ❌ |
 | 快照回滚 | ✅ | 有限 | ❌ | ❌ | ✅ | ✅ | ✅ | ❌ |
@@ -156,6 +158,9 @@ mxfs mount disk.mxfs /mnt/mergexfs
 
 # 5) 当网络盘用：真 WebDAV 服务，Windows 资源管理器 / macOS Finder 直接连
 #    不需要 root、不需要 FUSE、不用装驱动
+#    也可以直接开图形界面：拖拽上传、预览、快照、体检都在里面
+mxfs ui disk.mxfs                                    # http://127.0.0.1:8388/ 自动打开浏览器
+
 mxfs webdav disk.mxfs --addr 127.0.0.1:8080          # 只给本机
 mxfs webdav disk.mxfs --addr 0.0.0.0:8080 --user me --http-pass 强口令   # 给局域网用（必须带认证）
 #    Windows: 映射网络驱动器 -> http://127.0.0.1:8080/
@@ -274,7 +279,10 @@ MergeXFS/
 ├── internal/disk/      块设备层：密封、CRC32C、AES-GCM、PBKDF2、内存设备
 ├── internal/btree/     CoW B+ 树：定长键、虚拟块号、提交与合并
 ├── internal/fs/        文件系统：超级块、inode、目录、extent、压缩、去重、快照、GC、fsck
+├── cmd/mxfs/ui.go      图形界面后端（HTTP + REST，go:embed 内嵌前端）
+├── cmd/mxfs/ui_assets/ 图形界面前端（单文件 HTML/CSS/JS，无外部依赖）
 ├── docs/CLI.md         命令行参考（含每种子命令与常见错误）
+├── docs/UI.md          图形界面说明（参数、界面能力、HTTP 接口与状态码）
 ├── docs/DESIGN.md      设计推演与取舍
 ├── docs/FORMAT.md      磁盘格式规范 v1
 ├── tests/e2e.sh        命令行端到端演练
@@ -311,6 +319,6 @@ What it gives you: copy-on-write B+ tree (single root pointer, atomic commit, no
 
 Cross-system access has three paths: the CLI itself, `mxfs export` (projects the volume into a plain directory tree, works on Windows without WinFsp), and an optional FUSE mount on Linux/macOS.
 
-Build: `make build` (Go 1.23, no third-party deps except the optional FUSE adapter). Test: `make test`, `make e2e`. Format spec: `docs/FORMAT.md`. Design rationale: `docs/DESIGN.md`. CLI reference: `docs/CLI.md`.
+Build: `make build` (Go 1.23, no third-party deps except the optional FUSE adapter). Test: `make test`, `make e2e`. Format spec: `docs/FORMAT.md`. Design rationale: `docs/DESIGN.md`. CLI reference: `docs/CLI.md`. GUI: `docs/UI.md`.
 
 Known limits, stated plainly: the FUSE layer is compile-verified only on the build machine (no `/dev/fuse` there), record size is fixed at 4048 B, and there is a single writer per volume (concurrent processes queue on a file lock rather than writing in parallel).

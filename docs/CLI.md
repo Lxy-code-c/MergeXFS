@@ -33,6 +33,17 @@ mxfs mkfs backup.mxfs --size 64G --label 归档卷 --replicas 2
 mxfs mkfs vault.mxfs --size 4G --pass '正确马电池订书钉'
 ```
 
+## 图形界面
+
+不想敲命令就看界面：`mxfs ui <镜像>` 会在本机起一个小服务并自动打开浏览器，文件列表、拖拽上传、预览、快照、体检、扩容都在里面。默认只监听 `127.0.0.1`，界面的完整说明见 [UI.md](UI.md)。
+
+```bash
+mxfs ui disk.mxfs                       # 打开已有卷（http://127.0.0.1:8388/）
+mxfs ui new.mxfs --create --size 4G     # 卷不存在就新建
+mxfs ui vault.mxfs --pass 口令 --ro      # 加密卷 + 只读给别人看
+mxfs ui disk.mxfs --addr 0.0.0.0:8388 --user me --http-pass 强口令   # 局域网共享（必须带认证）
+```
+
 ## 当网络盘用（WebDAV）
 
 不想装 FUSE、没有 root，也能把卷挂成网络盘——Windows 资源管理器、macOS Finder、rclone、RaiDrive 都直接支持 WebDAV。
