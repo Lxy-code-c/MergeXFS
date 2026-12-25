@@ -16,6 +16,7 @@ import (
 type FS struct {
 	dev    disk.BlockIO
 	sealer *disk.Sealer
+	vkey   []byte // 卷的数据密钥（加密卷才有）：换口令时只重包它
 	sup    Super
 	tree   *btree.Tree
 
@@ -31,6 +32,8 @@ type FS struct {
 	// GC 的 mark 阶段必须把它们当活块，否则"定格读取"会在下载中途被新数据覆盖。
 	pinsMu sync.Mutex
 	pins   map[uint64]int
+
+	recoverNote string // 打开时做过根节点的代次回退（fsck 会打出来）
 
 	ro       bool   // 以只读方式打开：所有写事务直接拒绝
 	roReason string // 只读的原因（--ro 或卷带未知特性位）
@@ -71,25 +74,92 @@ func (b *bitset) count() uint64 {
 
 // ---- 设备适配（btree.Reader / btree.Writer）----
 
+// metaMirror 表示这个卷的树节点成对存放（(2k,2k+1) 互为镜像）。
+func (fs *FS) metaMirror() bool { return fs.sup.Flags&FlagMetaMirror != 0 }
+
 func (fs *FS) ReadNode(ptr uint64) ([]byte, error) {
 	buf := make([]byte, disk.PayloadSize)
-	if err := fs.dev.ReadBlock(ptr, buf); err != nil {
+	err := fs.dev.ReadBlock(ptr, buf)
+	if err == nil {
+		return buf, nil
+	}
+	// 正本坏了就用镜像顶上，并顺手把正本修回去（自愈）。
+	// 注意必须走 ReadBlock/WriteBlock：加密卷的 nonce 是块号，直接搬原始字节会解不开。
+	if !fs.metaMirror() || ptr%2 != 0 || ptr+1 >= fs.sup.TotalBlocks {
 		return nil, err
 	}
-	return buf, nil
+	alt := make([]byte, disk.PayloadSize)
+	if aerr := fs.dev.ReadBlock(ptr+1, alt); aerr != nil {
+		return nil, fmt.Errorf("树节点 %d 正本与镜像都读不出来（正本: %v；镜像 %d: %v）", ptr, err, ptr+1, aerr)
+	}
+	if werr := fs.dev.WriteBlock(ptr, alt); werr == nil {
+		fs.ReplicaHeals++
+	}
+	return alt, nil
 }
 
 func (fs *FS) AllocWrite(payload []byte) (uint64, error) {
-	b, err := fs.allocBlock()
-	if err != nil {
-		return 0, err
-	}
+	var b uint64
+	var err error
 	buf := make([]byte, disk.PayloadSize)
 	copy(buf, payload)
+	if fs.metaMirror() {
+		// 成对分配：正本 2k、镜像 2k+1。块号本身就把"镜像在哪"编码了，
+		// 不需要额外的映射表（映射表自己也会坏，那就没救了）。
+		if b, err = fs.allocPair(); err != nil {
+			return 0, err
+		}
+		if err := fs.dev.WriteBlock(b+1, buf); err != nil {
+			return 0, err
+		}
+		if err := fs.dev.WriteBlock(b, buf); err != nil {
+			return 0, err
+		}
+		return b, nil
+	}
+	if b, err = fs.allocBlock(); err != nil {
+		return 0, err
+	}
 	if err := fs.dev.WriteBlock(b, buf); err != nil {
 		return 0, err
 	}
 	return b, nil
+}
+
+// allocPair 找一对相邻且偶数对齐的空闲块（2k, 2k+1），两块的占用一起记账。
+func (fs *FS) allocPair() (uint64, error) {
+	fs.allocMu.Lock()
+	defer fs.allocMu.Unlock()
+	total := fs.sup.TotalBlocks
+	for i := 0; i < len(fs.free); i++ {
+		b := fs.free[i]
+		if b%2 != 0 || b+1 >= total || fs.used.test(b) || fs.used.test(b+1) {
+			continue
+		}
+		// 伙伴可能在表里任意位置（空闲表是逆序建的，奇数位在前），
+		// 不能只往后找，否则整张表都配不上对。
+		j := -1
+		for k := 0; k < len(fs.free); k++ {
+			if k != i && fs.free[k] == b+1 {
+				j = k
+				break
+			}
+		}
+		if j < 0 {
+			continue
+		}
+		hi, lo := i, j
+		if hi < lo {
+			hi, lo = lo, hi
+		}
+		fs.free = append(fs.free[:hi], fs.free[hi+1:]...)
+		fs.free = append(fs.free[:lo], fs.free[lo+1:]...)
+		fs.used.set(b)
+		fs.used.set(b + 1)
+		fs.curAlloc = append(fs.curAlloc, b, b+1)
+		return b, nil
+	}
+	return 0, ErrNoSpace
 }
 
 func (fs *FS) allocBlock() (uint64, error) {
@@ -152,6 +222,9 @@ func (fs *FS) rebuildFree() {
 type OpenOptions struct {
 	Passphrase string
 	ReadOnly   bool
+	// RecoverRoot 允许在"当前根节点不可读"时回退到上一代次的树（fsck --repair 用）。
+	// 只对单次显式请求生效：默认打开时的行为保持"坏就报错"，不偷偷用一个旧代次冒充当前卷。
+	RecoverRoot bool
 }
 
 // Open 打开镜像并完成一致性检查前的准备（不做 fsck）。
@@ -171,12 +244,16 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 		if opt.Passphrase == "" {
 			return nil, ErrEncrypted
 		}
-		key := disk.DeriveKey(opt.Passphrase, sup.Salt[:], int(sup.KDFIter))
+		key, _, err := sup.keyFromPass(opt.Passphrase)
+		if err != nil {
+			return nil, fmt.Errorf("%w（也可能是镜像损坏）: 根节点无法解密", ErrBadPass)
+		}
 		sealer, err := disk.NewSealer(key)
 		if err != nil {
 			return nil, err
 		}
 		fs.sealer = sealer
+		fs.vkey = key
 	} else {
 		sealer, _ := disk.NewSealer(nil)
 		fs.sealer = sealer
@@ -225,7 +302,15 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 		if sup.Encrypted() {
 			return nil, fmt.Errorf("%w（也可能是镜像损坏）: 根节点无法解密", ErrBadPass)
 		}
-		return nil, fmt.Errorf("%w: 根节点不可读: %v", ErrCorrupt, err)
+		if opt.RecoverRoot {
+			if ntr, note, rerr := fs.fallbackRoot(&fs.sup); rerr == nil && ntr != nil {
+				tr, err = ntr, nil
+				fs.recoverNote = note
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w: 根节点不可读: %v（树节点只有一份，可试 mxfs fsck <镜像> --repair 回退到上一个代次的树）", ErrCorrupt, err)
+		}
 	}
 	fs.tree = tr
 	fs.markUsed(SuperA)
@@ -236,6 +321,40 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 	}
 	fs.rebuildFree()
 	return fs, nil
+}
+
+// RecoverNote 返回打开时的代次回退说明（没回退则为空串）。
+func (fs *FS) RecoverNote() string { return fs.recoverNote }
+
+// fallbackRoot 在根节点读不出来时，用另一个超级块槽里上一代次的根指针救场。
+// 判定标准是"整棵树能扫完"——只看根节点能不能读不够，中间节点坏了同样会炸。
+func (fs *FS) fallbackRoot(cur *Super) (*btree.Tree, string, error) {
+	for _, s := range fs.readSuperSlots() {
+		if s.Gen >= cur.Gen || s.RootPtr == cur.RootPtr {
+			continue
+		}
+		fs.sup = *s
+		tr, err := btree.Open(fs, s.RootPtr)
+		if err != nil {
+			continue
+		}
+		if err := tr.ScanAll(func(btree.Key, []byte) bool { return true }); err != nil {
+			continue
+		}
+		adopted := *s
+		// 代次取"坏掉的那一代 +1"：比两个槽都新，旧日志/旧槽一律作废。
+		adopted.Gen = cur.Gen + 1
+		fs.sup = adopted
+		if err := fs.writeSuper(); err != nil {
+			return nil, "", err
+		}
+		if err := fs.dev.Sync(); err != nil {
+			return nil, "", err
+		}
+		note := fmt.Sprintf("当前根节点损坏，已回退到 gen %d 的树（丢掉最后一次写入）；请立刻复核并备份", s.Gen)
+		return tr, note, nil
+	}
+	return nil, "", fmt.Errorf("两个超级槽里的树都不可用")
 }
 
 // SetSealer 由设备实现提供，用于切换密钥（打开加密卷时）。

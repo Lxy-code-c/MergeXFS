@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path"
@@ -647,6 +648,15 @@ func (s *davServer) copyMove(w http.ResponseWriter, r *http.Request, p string) {
 			dp = "/"
 		}
 	}
+	// Destination 是 URI，非 ASCII 与空格一定被百分号编码过（Finder/Explorer 都这样）。
+	// 不解码就会在卷里真的建出 "%E6%90%AC%E8%B5%B0.bin" 这种名字：
+	// 客户端以为改名成功，用户在卷里看到一串 %XX——静默改名，比报错难查得多。
+	if un, uerr := url.PathUnescape(dp); uerr == nil {
+		dp = un
+	} else {
+		http.Error(w, "Destination 的百分号编码不合法", http.StatusBadRequest)
+		return
+	}
 	dst, ok := cleanPath(dp)
 	if !ok || dst == "/" {
 		http.Error(w, "Destination 非法", http.StatusBadRequest)
@@ -796,14 +806,89 @@ func (s *davServer) proppatch(w http.ResponseWriter, r *http.Request, p string) 
 	if !s.guardLocked(w, r, p) {
 		return
 	}
-	// 不支持自定义属性（Finder 打标签会走到这里）：按规范回 207 + 403，
-	// 客户端会当成"该属性不支持"继续干活，而不是把整个挂载判失败。
-	body := xml.Header + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>` +
-		urlEscape(p) + `</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 403 Forbidden</D:status>` +
-		`</D:propstat></D:response></D:multistatus>`
+	// 能落地的只做 getlastmodified（Windows/Office 复制文件后会 SET 它，
+	// 一律 403 会让"复制后时间变了"变成每次都要吵的问题）；其余属性照规范 403，
+	// 客户端会把它们当成"该属性不支持"继续干活，而不是把挂载判失败。
+	okProps, badProps := s.applyProps(r, p)
+	var b strings.Builder
+	b.WriteString(xml.Header + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>`)
+	b.WriteString(xmlEscape(p))
+	b.WriteString(`</D:href>`)
+	if len(okProps) > 0 {
+		b.WriteString(`<D:propstat><D:prop>`)
+		for _, n := range okProps {
+			b.WriteString(`<D:` + n + `/>`)
+		}
+		b.WriteString(`</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>`)
+	}
+	b.WriteString(`<D:propstat><D:prop>`)
+	for _, n := range badProps {
+		b.WriteString(`<D:` + n + `/>`)
+	}
+	if len(badProps) == 0 {
+		b.WriteString(`<D:x-ignored/>`)
+	}
+	b.WriteString(`</D:prop><D:status>HTTP/1.1 403 Forbidden</D:status></D:propstat>`)
+	b.WriteString(`</D:response></D:multistatus>`)
 	w.Header().Set("Content-Type", `application/xml; charset="utf-8"`)
 	w.WriteHeader(http.StatusMultiStatus)
-	io.WriteString(w, body)
+	io.WriteString(w, b.String())
+}
+
+// applyProps 处理 PROPPATCH 里的 set 段：只认 DAV:getlastmodified，其余原样报回去。
+func (s *davServer) applyProps(r *http.Request, p string) (ok, bad []string) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+	if err != nil || len(raw) == 0 {
+		return nil, []string{"unknown"}
+	}
+	dec := xml.NewDecoder(strings.NewReader(string(raw)))
+	inProp, inSet := 0, 0
+	var cur string
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			switch t.Name.Local {
+			case "prop":
+				inProp++
+			case "set":
+				inSet++
+			default:
+				if inProp > 0 && inSet > 0 {
+					cur = t.Name.Local
+					if t.Name.Space == "DAV:" && cur == "getlastmodified" {
+						var v string
+						if err := dec.DecodeElement(&v, &t); err == nil {
+							if mt, perr := http.ParseTime(strings.TrimSpace(v)); perr == nil && !s.ro {
+								if in, serr := s.vfs.Stat(p); serr == nil {
+									s.vfs.Utimens(p, in.Mtime, mt.UnixNano())
+									ok = append(ok, cur)
+									continue
+								}
+							}
+						}
+						bad = append(bad, cur)
+						continue
+					}
+					bad = append(bad, cur)
+				}
+			}
+		case xml.EndElement:
+			switch t.Name.Local {
+			case "prop":
+				inProp--
+			case "set":
+				inSet--
+			}
+		}
+	}
+	if ok == nil && bad == nil {
+		bad = []string{"unknown"}
+	}
+	return ok, bad
 }
 
 // davFile 把 inode 包成 io.ReadSeeker，供 http.ServeContent 做 Range 与流式发送。

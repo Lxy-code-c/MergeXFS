@@ -146,19 +146,55 @@ func (fs *FS) Rollback(id uint64) error {
 		}
 		return fmt.Errorf("快照 #%d 不存在；现有快照: %s", id, strings.Join(ids, "、"))
 	}
+	// 回滚前先把"当前的快照表"记下来：回滚只该还原文件，不该还原快照账本。
+	keep := make(map[uint64]*Snapshot, len(snaps))
+	for _, s := range snaps {
+		keep[s.ID] = s
+	}
 	if err := fs.tree.SetRoot(target.Root); err != nil {
 		return err
 	}
-	// 回滚后保留全部快照记录（可再次切回更早/更新的快照）
-	maxID := fs.sup.SnapSeq
-	for _, s := range snaps {
-		if s.ID > maxID {
-			maxID = s.ID
+	// 目标快照的树里带着"当时那一份快照表"。被删掉的快照会因此复活——
+	// 活过来的记录指向已经回收的块，读出来是别的文件的内容，而 fsck 还是"健康"。
+	// 所以：恢复后树里有、当前表里没有的快照记录一律删掉，再把当前表逐条写回。
+	stale, err := snapshotIDs(fs.tree)
+	if err != nil {
+		return err
+	}
+	for _, id := range stale {
+		if _, ok := keep[id]; ok {
+			continue
 		}
+		if _, err := fs.tree.Delete(btreeSnapKey(id)); err != nil {
+			return err
+		}
+	}
+	for _, s := range snaps {
 		if err := fs.tree.Put(btreeSnapKey(s.ID), s.encode()); err != nil {
 			return err
 		}
 	}
-	fs.sup.SnapSeq = maxID
+	// SnapSeq 只增不减：删掉的编号不能回收再用，否则旧记录会指向新快照。
+	for _, s := range snaps {
+		if s.ID > fs.sup.SnapSeq {
+			fs.sup.SnapSeq = s.ID
+		}
+	}
 	return tx.Commit()
+}
+
+// snapshotIDs 列出树里现有的快照编号（升序）。
+func snapshotIDs(t *btree.Tree) ([]uint64, error) {
+	var ids []uint64
+	lo := btree.MakeKey(btree.TSnap, 0, 0)
+	hi := btree.MakeKey(btree.TSnap+1, 0, 0)
+	err := t.Scan(lo, &hi, func(k btree.Key, v []byte) bool {
+		ids = append(ids, k.Ino())
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids, nil
 }

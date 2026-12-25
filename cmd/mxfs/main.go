@@ -47,6 +47,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs fsck <镜像> [--repair]
   mxfs gc   <镜像>
   mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
+  mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]
   mxfs grow <镜像> <新大小>
   mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]
   mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]
@@ -115,13 +116,20 @@ func main() {
 	case "df":
 		err = withFS(args, cmdDf)
 	case "fsck":
-		err = withFS(args, cmdFsck)
+		// --repair 才允许回退代次：普通打开不偷偷换成一个旧版本的树。
+		if hasArg(args, "--repair") {
+			err = withFSOpts(args, fs.OpenOptions{RecoverRoot: true}, cmdFsck)
+		} else {
+			err = withFS(args, cmdFsck)
+		}
 	case "gc":
 		err = withFS(args, cmdGc)
 	case "snap":
 		err = withFS(args, cmdSnap)
 	case "grow":
 		err = cmdGrow(args)
+	case "rekey":
+		err = cmdRekey(args)
 	case "export":
 		err = withFS(args, cmdExport)
 	case "import":
@@ -307,7 +315,22 @@ func cmdMkfs(args []string) error {
 // withFS 打开镜像、执行子命令、关闭。
 // 全局参数（--pass / --ro）允许出现在任意位置，剩下原样交给子命令，
 // 免得 "--pass" 写在文件路径之后却被 flag 包当成位置参数忽略掉。
+// hasArg 判断参数里是否出现某个开关（不解析值，只用于选打开方式）。
+func hasArg(args []string, name string) bool {
+	for _, a := range args {
+		if a == name {
+			return true
+		}
+	}
+	return false
+}
+
 func withFS(args []string, fn func(f *fs.FS, rest []string) error) error {
+	return withFSOpts(args, fs.OpenOptions{}, fn)
+}
+
+// withFSOpts 与 withFS 相同，但允许指定打开选项（fsck --repair 要 RecoverRoot）。
+func withFSOpts(args []string, opt fs.OpenOptions, fn func(f *fs.FS, rest []string) error) error {
 	if len(args) == 0 {
 		return fmt.Errorf("缺少镜像路径")
 	}
@@ -315,6 +338,9 @@ func withFS(args []string, fn func(f *fs.FS, rest []string) error) error {
 	pass := os.Getenv("MXFS_PASS")
 	ro := false
 	var rest []string
+	if opt.Passphrase != "" {
+		pass = opt.Passphrase
+	}
 	for i := 1; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -338,16 +364,28 @@ func withFS(args []string, fn func(f *fs.FS, rest []string) error) error {
 	if err != nil {
 		return fmt.Errorf("打开镜像 %s: %w", path, err)
 	}
-	f, err := fs.Open(dev, fs.OpenOptions{Passphrase: pass, ReadOnly: ro})
+	opt.Passphrase = pass
+	opt.ReadOnly = opt.ReadOnly || ro
+	f, err := fs.Open(dev, opt)
 	if err != nil {
 		dev.Close()
 		return err
+	}
+	if note := f.RecoverNote(); note != "" {
+		fmt.Printf("注意: %s\n", note)
 	}
 	err = fn(f, rest)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
 	return err
+}
+
+func metaMirrorText(on bool) string {
+	if on {
+		return "双份（正本+镜像，坏一个自动顶上）"
+	}
+	return "单份（旧格式卷，可 fsck --repair 回退代次）"
 }
 
 func cmdInfo(f *fs.FS) error {
@@ -364,6 +402,8 @@ func cmdInfo(f *fs.FS) error {
 	fmt.Printf("  容量      : %s，已用 %s（%.1f%%），可用 %s\n",
 		humanBytes(int64(total)*disk.BlockSize), humanBytes(int64(used)*disk.BlockSize),
 		100*float64(used)/float64(total), humanBytes(int64(free)*disk.BlockSize))
+	fmt.Printf("  树节点    : %s\n", metaMirrorText(sup.Flags&fs.FlagMetaMirror != 0))
+	fmt.Printf("  树节点    : %s\n", metaMirrorText(sup.Flags&fs.FlagMetaMirror != 0))
 	fmt.Printf("  特性      : 压缩=%v 去重=%v 副本=%v 加密=%v\n",
 		sup.Flags&fs.FlagCompress != 0, sup.Flags&fs.FlagDedup != 0,
 		sup.Flags&fs.FlagReplicas != 0, sup.Encrypted())
@@ -1071,6 +1111,9 @@ func cmdFsck(f *fs.FS, args []string) error {
 	fmt.Printf("MergeXFS 体检报告 (gen %d)\n", rep.Gen)
 	fmt.Printf("  树高 %d，键 %d 个：inode %d（目录 %d，符号链接 %d），extent %d，数据块校验 %d，扩展属性块 %d，快照 %d\n",
 		rep.Depth, rep.Keys, rep.Inodes, rep.Dirs, rep.Symlinks, rep.Extents, rep.DataBlocks, rep.XattrChunks, rep.Snapshots)
+	if rep.MetaMirrors > 0 {
+		fmt.Printf("  树节点镜像: %d 组（本次补写 %d 组）\n", rep.MetaMirrors, rep.MirrorFixed)
+	}
 	if rep.Repaired > 0 {
 		fmt.Printf("  已修复项: %d\n", rep.Repaired)
 	}
@@ -1161,6 +1204,67 @@ func cmdSnap(f *fs.FS, args []string) error {
 		return nil
 	}
 	return fmt.Errorf("未知子命令 %q", args[0])
+}
+
+func cmdRekey(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("用法: mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]")
+	}
+	path := args[0]
+	pass := os.Getenv("MXFS_PASS")
+	newPass := os.Getenv("MXFS_NEW_PASS")
+	// 和 withFS 一样手动扫：Go 的 flag 包一碰到位置参数就停，
+	// "--new-pass" 写在镜像后面会被静默忽略，用户只看到"缺少 --new-pass"。
+	for i := 1; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "--pass" || a == "-pass":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--pass 缺少口令")
+			}
+			pass = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--pass=") || strings.HasPrefix(a, "-pass="):
+			pass = a[strings.Index(a, "=")+1:]
+		case a == "--new-pass" || a == "-new-pass":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--new-pass 缺少口令")
+			}
+			newPass = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--new-pass=") || strings.HasPrefix(a, "-new-pass="):
+			newPass = a[strings.Index(a, "=")+1:]
+		default:
+			return fmt.Errorf("用法: mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]（多余的参数: %s）", a)
+		}
+	}
+	if newPass == "" {
+		return fmt.Errorf("缺少 --new-pass（新口令，至少 8 个字符）")
+	}
+	dev, err := disk.OpenFile(path, nil, 0)
+	if err != nil {
+		return fmt.Errorf("打开镜像 %s: %w", path, err)
+	}
+	f, err := fs.Open(dev, fs.OpenOptions{Passphrase: pass})
+	if err != nil {
+		dev.Close()
+		return err
+	}
+	defer f.Close()
+	sup := f.Super()
+	if !sup.Encrypted() {
+		return fmt.Errorf("这个卷没有加密，没有口令可换（要加密请在 mkfs 时给 --pass）")
+	}
+	wasSlot := f.KeySlot()
+	if err := f.Rekey(newPass); err != nil {
+		return err
+	}
+	fmt.Printf("口令已更换（数据块一个都没重写）。\n")
+	if !wasSlot {
+		fmt.Printf("顺带升级：这个卷原来把口令派生值直接当数据密钥（v1），现在换成了钥匙槽（v2），以后换口令都是秒级。\n")
+	}
+	fmt.Printf("旧口令立刻失效，请用新口令打开。\n")
+	return nil
 }
 
 func cmdGrow(args []string) error {

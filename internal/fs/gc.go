@@ -33,6 +33,11 @@ func (fs *FS) markTree(root uint64, bs *bitset, stats *gcStats) error {
 			if !bs.test(n.Ptr) {
 				bs.set(n.Ptr)
 			}
+			// 树节点是有镜像的：漏标镜像块会被当成垃圾回收掉，
+			// 之后正本一坏就找不到替身了。
+			if fs.metaMirror() && n.Ptr%2 == 0 && n.Ptr+1 < bsLen(bs) {
+				bs.set(n.Ptr + 1)
+			}
 			if stats != nil {
 				stats.Nodes++
 			}

@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"bytes"
 	"fmt"
 	"sort"
 	"strings"
@@ -33,6 +34,10 @@ type FsckReport struct {
 	Dirs        int
 	Symlinks    int
 	Snapshots   int
+	// MetaMirrors 是这个卷的树节点镜像组数（每组 = 正本 + 镜像两块），
+	// MirrorFixed 是这次体检现场补写好的组数。
+	MetaMirrors int
+	MirrorFixed int
 	Errors      []string
 	// Notes 记录"修好了但有代价"的事项：块级损坏只能整段丢弃，
 	// 要把丢了哪一段说清楚，不能只报一句"已修复"。
@@ -54,8 +59,16 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 
 	rep := &FsckReport{Gen: fs.sup.Gen, Depth: fs.tree.Depth()}
 	// 事务日志：有记录就必须能通过校验。坏日志不影响已有数据，但会让"掉电补齐"失效。
+	//
+	// 分两种口径：CRC 不过 = "写到一半掉电"的常态，已有数据是安全的，只算保护降级（Notes）；
+	// 结构解不出来 = 真损坏，照样报错。
 	if _, jerr := fs.readJournal(); jerr != nil {
-		rep.Errors = append(rep.Errors, fmt.Sprintf("事务日志不可用（%v），掉电后无法靠日志补齐", jerr))
+		msg := fmt.Sprintf("事务日志损坏（%v），掉电后无法靠日志补齐；已有数据不受影响", jerr)
+		if strings.Contains(jerr.Error(), "校验失败") {
+			rep.Notes = append(rep.Notes, msg)
+		} else {
+			rep.Errors = append(rep.Errors, msg)
+		}
 		if repair {
 			if err := fs.dev.WriteRaw(Reserved, make([]byte, disk.BlockSize)); err == nil {
 				rep.Repaired++
@@ -494,6 +507,10 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 		}
 	}
 
+	// 树节点镜像：正本/镜像必须都在、且内容一致。
+	// 这一项必须在别的检查之后做：前面的读会走自愈路径，把"镜像坏了"悄悄修好却没人记账。
+	fs.checkMirrors(rep, repair)
+
 	if repair && rep.Repaired > 0 {
 		if err := tx.Commit(); err != nil {
 			return nil, err
@@ -533,4 +550,93 @@ func describeRefs(refs []physRef, head int) string {
 		fmt.Fprintf(&b, "ino=%d chunk=%d", r.ino, r.chunk)
 	}
 	return b.String()
+}
+
+// checkMirrors 逐组核对树节点镜像（只在启用树节点镜像的卷上有意义）。
+func (fs *FS) checkMirrors(rep *FsckReport, repair bool) {
+	if !fs.metaMirror() {
+		return
+	}
+	roots := []uint64{fs.sup.RootPtr}
+	lo := btree.MakeKey(btree.TSnap, 0, 0)
+	hi := btree.MakeKey(btree.TSnap+1, 0, 0)
+	var snapRoots []uint64
+	if err := fs.tree.Scan(lo, &hi, func(k btree.Key, v []byte) bool {
+		if s, err := decodeSnapshot(k.Ino(), v); err == nil {
+			snapRoots = append(snapRoots, s.Root)
+		}
+		return true
+	}); err == nil {
+		roots = append(roots, snapRoots...)
+	}
+	seen := map[uint64]bool{}
+	var bad, fixedMsgs []string
+	for _, r := range roots {
+		if r == 0 {
+			continue
+		}
+		tr, err := btree.Open(fs, r)
+		if err != nil {
+			continue // 打不开的树已经在别处报过
+		}
+		tr.WalkNodes(func(n btree.RunNode) {
+			ptr := n.Ptr
+			if ptr%2 != 0 || ptr+1 >= fs.sup.TotalBlocks || seen[ptr] {
+				return
+			}
+			seen[ptr] = true
+			rep.MetaMirrors++
+			a := make([]byte, disk.PayloadSize)
+			bb := make([]byte, disk.PayloadSize)
+			e1 := fs.dev.ReadBlock(ptr, a)
+			e2 := fs.dev.ReadBlock(ptr+1, bb)
+			switch {
+			case e1 == nil && e2 == nil && bytes.Equal(a, bb):
+				return
+			case e1 == nil && e2 != nil:
+				msg := fmt.Sprintf("树节点 %d 的镜像 %d 读不出来（%v），正本完好", ptr, ptr+1, e2)
+				if repair {
+					if err := fs.dev.WriteBlock(ptr+1, a); err == nil {
+						rep.MirrorFixed++
+						fixedMsgs = append(fixedMsgs, msg)
+						return
+					}
+				}
+				bad = append(bad, msg)
+			case e1 != nil && e2 == nil:
+				msg := fmt.Sprintf("树节点 %d 正本读不出来（%v），已用镜像 %d 补回", ptr, e1, ptr+1)
+				if repair {
+					if err := fs.dev.WriteBlock(ptr, bb); err == nil {
+						rep.MirrorFixed++
+						fixedMsgs = append(fixedMsgs, msg)
+						return
+					}
+				}
+				bad = append(bad, msg)
+			case e1 == nil && e2 == nil:
+				// 两边都能读但内容不同：以正本为准重写镜像，并如实记一笔。
+				msg := fmt.Sprintf("树节点 %d 正本与镜像 %d 内容不一致", ptr, ptr+1)
+				if repair {
+					if err := fs.dev.WriteBlock(ptr+1, a); err == nil {
+						rep.MirrorFixed++
+						fixedMsgs = append(fixedMsgs, msg)
+						return
+					}
+				}
+				bad = append(bad, msg)
+			default:
+				bad = append(bad, fmt.Sprintf("树节点 %d 正本与镜像 %d 都读不出来", ptr, ptr+1))
+			}
+		})
+	}
+	for _, m := range bad {
+		rep.Errors = append(rep.Errors, m)
+	}
+	if repair && rep.MirrorFixed > 0 {
+		rep.Repaired += rep.MirrorFixed
+		if err := fs.dev.Sync(); err == nil {
+			rep.Notes = append(rep.Notes, fmt.Sprintf("补写/校正了 %d 组树节点镜像", rep.MirrorFixed))
+		}
+	}
+	_ = fixedMsgs
 }

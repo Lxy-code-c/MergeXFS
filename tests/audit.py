@@ -1389,6 +1389,149 @@ def _():
     mx("fsck", p)
 
 
+@case("snap", "删掉快照再回滚：不能复活（复活会指向别人的数据）")
+def _():
+    p = img("snap-unrm.mxfs", size="64M")
+    mx("put", p, wf("su1.bin", b"a" * 3000), "/f")
+    mx("snap", p, "create", "s1")
+    mx("put", p, wf("su2.bin", b"b" * 5000), "/f")
+    mx("snap", p, "create", "s2")
+    mx("snap", p, "rm", "1")
+    mx("gc", p)
+    mx("put", p, wf("su3.bin", b"c" * 7000), "/f")
+    mx("snap", p, "rollback", "2")
+    lst = mx("snap", p, "list").stdout.decode()
+    assert "#1" not in lst, f"删掉的快照又活了: {lst}"
+    r = mx("snap", p, "rollback", "1", ok=False)
+    assert err_has(r, "不存在"), r.stderr.decode()
+    got = mx("cat", p, "/f").stdout
+    assert got == b"b" * 5000, f"回滚到 s2 的内容不对: {len(got)} 字节"
+    mx("fsck", p)
+
+
+@case("pass", "换口令：旧口令立刻失效、新口令能读回、数据块一个都没重写")
+def _():
+    p = img("rekey.mxfs", "--pass", "oldpass88", size="32M")
+    body = bytes(range(256)) * 80
+    mx("put", p, wf("rk.bin", body), "/r", "--pass", "oldpass88")
+    # 先记下数据块的原始字节：换口令只该动超级块/日志
+    import struct
+    raw_before = {}
+    with open(p, "rb") as f:
+        for blk in (3, 4, 5, 6, 7):
+            f.seek(blk * 4096)
+            raw_before[blk] = f.read(4096)
+    out = mx("rekey", p, "--pass", "oldpass88", "--new-pass", "newpass99").stdout.decode()
+    assert "口令已更换" in out, out
+    r = mx("ls", p, "/", "--pass", "oldpass88", ok=False)
+    assert err_has(r, "口令"), r.stderr.decode()
+    got = mx("cat", p, "/r", "--pass", "newpass99").stdout
+    assert got == body, f"换口令后内容变了: {len(got)} 字节"
+    with open(p, "rb") as f:
+        for blk, old in raw_before.items():
+            f.seek(blk * 4096)
+            assert f.read(4096) == old, f"块 {blk} 在换口令时被改写了"
+    # 再换一次（v2→v2 也要稳）
+    mx("rekey", p, "--pass", "newpass99", "--new-pass", "thirdpass7")
+    assert mx("cat", p, "/r", "--pass", "thirdpass7").stdout == body
+    mx("fsck", p, "--pass", "thirdpass7")
+    # 没加密的卷要明确拒绝；短口令要明确拒绝
+    q = img("rekey-plain.mxfs", size="16M")
+    r = mx("rekey", q, "--new-pass", "abcdefgh", ok=False)
+    assert err_has(r, "没有加密"), r.stderr.decode()
+    r = mx("rekey", p, "--pass", "thirdpass7", "--new-pass", "short", ok=False)
+    assert err_has(r, "8 个字符"), r.stderr.decode()
+
+
+@case("fsck", "树节点镜像：正本坏一个还能读、fsck 报组数、双坏才回退代次")
+def _():
+    import struct
+    p = img("mirror.mxfs", "--replicas", "2", size="32M")
+    body = b"m" * 30000
+    mx("put", p, wf("mm.bin", body), "/f")
+    mx("put", p, wf("mm2.bin", b"hello"), "/later")
+    info = mx("info", p).stdout.decode()
+    assert "双份" in info, f"replicas=2 的卷应该报树节点双份: {info}"
+
+    def cur_root(path):
+        with open(path, "rb") as f:
+            best = None
+            for slot in (0, 1):
+                f.seek(slot * 4096)
+                h = f.read(4096)
+                g = struct.unpack(">Q", h[24:32])[0]
+                r = struct.unpack(">Q", h[32:40])[0]
+                if best is None or g > best[0]:
+                    best = (g, r)
+            return best[1]
+
+    root = cur_root(p)
+    assert root % 2 == 0, f"镜像卷的根块号应为偶数: {root}"
+    # 只坏正本：整卷照旧能用，而且正本会被自愈写回
+    with open(p, "r+b") as f:
+        f.seek(root * 4096 + 100)
+        b = f.read(1)
+        f.seek(root * 4096 + 100)
+        f.write(bytes([b[0] ^ 0xFF]))
+    assert mx("cat", p, "/f").stdout == body, "正本坏了、镜像还在，却读不出文件"
+    rep = mx("fsck", p).stdout.decode()
+    assert "树节点镜像" in rep, rep
+    assert "健康" in rep, rep
+    # 正本与镜像都坏：普通打开要报清楚，fsck --repair 回退上一代次（丢掉最后一次写入）
+    with open(p, "r+b") as f:
+        for blk in (root, root + 1):
+            f.seek(blk * 4096 + 100)
+            b = f.read(1)
+            f.seek(blk * 4096 + 100)
+            f.write(bytes([b[0] ^ 0xFF]))
+    r = mx("ls", p, "/", ok=False)
+    assert err_has(r, "正本与镜像都读不出来"), r.stderr.decode()
+    out = mx("fsck", p, "--repair").stdout.decode()
+    assert "回退" in out, out
+    assert "健康" in out, out
+    mx("ls", p, "/")
+
+
+@case("dav", "客户端兼容：Destination 百分号解码、PROPPATCH 的 getlastmodified 真落盘")
+def _():
+    import re
+    p = img("dav-client.mxfs", size="32M")
+    srv = dav(p)
+    try:
+        st, _, _ = srv.req("PUT", "/a.txt", body=b"x")
+        assert st in (201, 204), st
+        enc = "%E6%90%AC%E8%B5%B0.bin"
+        st, _, _ = srv.req("MOVE", "/a.txt", headers={"Destination": f"http://127.0.0.1:{srv.port}/{enc}"})
+        assert st == 201, st
+        st, got, _ = srv.req("GET", f"/{enc}")
+        assert st == 200 and got == b"x", (st, got)
+        names = mx("ls", p, "/").stdout.decode()
+        assert "%E6" not in names, f"卷里出现了百分号字面名字: {names}"
+        # 带空格的 COPY
+        st, _, _ = srv.req("COPY", f"/{enc}", headers={"Destination": "/with%20space.bin"})
+        assert st == 201, st
+        assert srv.req("GET", "/with%20space.bin")[1] == b"x"
+        # 坏编码要 400
+        st, _, _ = srv.req("MOVE", "/with%20space.bin", headers={"Destination": "/bad%zz.bin"})
+        assert st == 400, f"坏百分号编码应回 400，实际 {st}"
+        # PROPPATCH 的 getlastmodified 要真的改掉 mtime
+        pp = (b'<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" '
+              b'xmlns:Z="urn:schemas-microsoft-com:"><D:set><D:prop>'
+              b"<D:getlastmodified>Mon, 01 Jan 2024 00:00:00 GMT</D:getlastmodified>"
+              b"<Z:Win32LastModifiedTime>Mon, 01 Jan 2024 00:00:00 GMT</Z:Win32LastModifiedTime>"
+              b"</D:prop></D:set></D:propertyupdate>")
+        st, body, _ = srv.req("PROPPATCH", f"/{enc}", body=pp, headers={"Content-Type": "application/xml"})
+        assert st == 207, st
+        text = body.decode()
+        assert "200 OK" in text and "403 Forbidden" in text, text
+        st, body, _ = srv.req("PROPFIND", f"/{enc}", headers={"Depth": "0"})
+        m = re.search(r"<D:getlastmodified>([^<]+)", body.decode())
+        assert m and "2024" in m.group(1), f"修改时间没被应用: {m and m.group(1)}"
+    finally:
+        srv.close()
+    mx("fsck", p)
+
+
 GROUPS = set(sys.argv[1:])
 
 

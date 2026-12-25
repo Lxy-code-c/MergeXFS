@@ -55,19 +55,28 @@ type Super struct {
 	UUID        [16]byte
 	CreatedAt   int64
 	Label       [32]byte
-	CRC         uint32
+	// 钥匙槽（v2）：卷的数据密钥由口令派生的 KEK 包住存在这里。
+	// 换口令只重包这 32 字节，数据块一个都不用重写，也不会出现"重写到一半掉电"的半新半旧卷。
+	KeyNonce   [12]byte
+	WrappedKey [48]byte // 32 字节数据密钥 + 16 字节 GCM 认证标签
+	CRC        uint32
 }
 
+// superEncLen 是被 CRC 保护、也需要整体存进日志的超级块长度（含 v2 钥匙槽尾巴）。
+const superEncLen = 208
+
 const (
-	FlagEncrypted uint32 = 1 << 0
-	FlagCompress  uint32 = 1 << 1
-	FlagDedup     uint32 = 1 << 2
-	FlagReplicas  uint32 = 1 << 3
-	FlagCasefold  uint32 = 1 << 4 // 名字不区分大小写并按 NFD 比较（跨 macOS/Windows 友好）
+	FlagEncrypted  uint32 = 1 << 0
+	FlagCompress   uint32 = 1 << 1
+	FlagDedup      uint32 = 1 << 2
+	FlagReplicas   uint32 = 1 << 3
+	FlagCasefold   uint32 = 1 << 4 // 名字不区分大小写并按 NFD 比较（跨 macOS/Windows 友好）
+	FlagKeySlot    uint32 = 1 << 5 // 密钥槽（v2）：数据密钥由 KEK 包住，支持换口令
+	FlagMetaMirror uint32 = 1 << 6 // 树节点双份（成对分配，(2k,2k+1) 互为镜像），根/中间节点坏一个不丢卷
 )
 
 // allKnownFlags 是本实现认识的全部特性位；其余一律视为"新版本才有"。
-const allKnownFlags = FlagEncrypted | FlagCompress | FlagDedup | FlagReplicas | FlagCasefold
+const allKnownFlags = FlagEncrypted | FlagCompress | FlagDedup | FlagReplicas | FlagCasefold | FlagKeySlot | FlagMetaMirror
 
 func (s *Super) Encrypted() bool { return s.Flags&FlagEncrypted != 0 }
 
@@ -89,10 +98,30 @@ func (s *Super) encode() []byte {
 	copy(buf[104:136], s.Label[:])
 	crc := crc32.Checksum(buf[0:140], crc32.MakeTable(crc32.Castagnoli))
 	binary.BigEndian.PutUint32(buf[140:144], crc)
+	// 尾巴（144 起）是 v2 的钥匙槽，单独一段 CRC：老版本只校验前 140 字节，
+	// 照样能认出"这是个带未知特性位的卷"并只读打开，不会拿错钥匙往里写。
+	copy(buf[144:156], s.KeyNonce[:])
+	copy(buf[156:204], s.WrappedKey[:])
+	crc2 := crc32.Checksum(buf[144:204], crc32.MakeTable(crc32.Castagnoli))
+	binary.BigEndian.PutUint32(buf[204:208], crc2)
 	return buf
 }
 
-func decodeSuper(buf []byte) (*Super, error) {
+// decodeSuperHead 只解前 144 字节（v1 日志的布局），不校验钥匙槽段。
+func decodeSuperHead(buf []byte) (*Super, error) {
+	s, err := decodeSuper(buf)
+	if err != nil {
+		// v1 日志没有尾巴，crc2 校验会失败，这里退回到"只解字段"。
+		if s2, err2 := decodeSuperFields(buf); err2 == nil {
+			return s2, nil
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+// decodeSuperFields 解字段但不做任何校验（只给 v1 日志兼容用）。
+func decodeSuperFields(buf []byte) (*Super, error) {
 	if len(buf) < disk.BlockSize {
 		return nil, ErrCorrupt
 	}
@@ -120,6 +149,41 @@ func decodeSuper(buf []byte) (*Super, error) {
 	return s, nil
 }
 
+func decodeSuper(buf []byte) (*Super, error) {
+	if len(buf) < disk.BlockSize {
+		return nil, ErrCorrupt
+	}
+	s := &Super{}
+	copy(s.Magic[:], buf[0:8])
+	if string(s.Magic[:]) != Magic {
+		return nil, fmt.Errorf("%w: magic 不匹配", ErrCorrupt)
+	}
+	if crc32.Checksum(buf[0:140], crc32.MakeTable(crc32.Castagnoli)) != binary.BigEndian.Uint32(buf[140:144]) {
+		return nil, fmt.Errorf("%w: 超级块校验失败", ErrCorrupt)
+	}
+	s.Version = binary.BigEndian.Uint32(buf[8:12])
+	s.BlockSize = binary.BigEndian.Uint32(buf[12:16])
+	s.TotalBlocks = binary.BigEndian.Uint64(buf[16:24])
+	s.Gen = binary.BigEndian.Uint64(buf[24:32])
+	s.RootPtr = binary.BigEndian.Uint64(buf[32:40])
+	s.SnapSeq = binary.BigEndian.Uint64(buf[40:48])
+	s.NextIno = binary.BigEndian.Uint64(buf[48:56])
+	s.Flags = binary.BigEndian.Uint32(buf[56:60])
+	s.KDFIter = binary.BigEndian.Uint32(buf[60:64])
+	copy(s.Salt[:], buf[64:80])
+	copy(s.UUID[:], buf[80:96])
+	s.CreatedAt = int64(binary.BigEndian.Uint64(buf[96:104]))
+	copy(s.Label[:], buf[104:136])
+	copy(s.KeyNonce[:], buf[144:156])
+	copy(s.WrappedKey[:], buf[156:204])
+	if s.Version >= 2 && s.Flags&FlagKeySlot != 0 {
+		if crc32.Checksum(buf[144:204], crc32.MakeTable(crc32.Castagnoli)) != binary.BigEndian.Uint32(buf[204:208]) {
+			return nil, fmt.Errorf("%w: 钥匙槽校验失败", ErrCorrupt)
+		}
+	}
+	return s, nil
+}
+
 // JournalMagic 标记事务日志块里有一条"待生效的超级块"。
 var JournalMagic = [8]byte{'M', 'X', 'F', 'S', 'J', 'R', 'N', '1'}
 
@@ -133,14 +197,18 @@ var JournalMagic = [8]byte{'M', 'X', 'F', 'S', 'J', 'R', 'N', '1'}
 // 日志块只保存"最后一次提交想写进的超级块"。提交顺序是：数据块 → 日志 → 超级块。
 // 掉电落在日志和超级块之间时，下次打开看到 journal.Gen == sup.Gen+1，直接把日志里的
 // 超级块补上（roll forward）；落后或损坏的日志一律忽略，以超级块为准。
-const journalCRC = 160
-const journalHead = 164
+const journalCRC = 224 // v2：日志里放完整的 208 字节超级块（含钥匙槽）
+const journalHead = 228
+const journalCRCV1 = 160 // v1 老日志只放 144 字节
+const journalHeadV1 = 164
 
 func (fs *FS) writeJournal(s *Super) error {
 	buf := make([]byte, disk.BlockSize)
 	copy(buf[0:8], JournalMagic[:])
 	binary.BigEndian.PutUint64(buf[8:16], s.Gen)
-	copy(buf[16:160], s.encode()[:144])
+	// 必须连钥匙槽一起写：只放前 144 字节的话，回滚日志时超级块里的
+	// 数据密钥会被写成全零，整个卷立刻打不开。
+	copy(buf[16:16+superEncLen], s.encode()[:superEncLen])
 	crc := crc32.Checksum(buf[0:journalCRC], crc32.MakeTable(crc32.Castagnoli))
 	binary.BigEndian.PutUint32(buf[journalCRC:journalHead], crc)
 	return fs.dev.WriteRaw(Reserved, buf)
@@ -155,12 +223,19 @@ func (fs *FS) readJournal() (*Super, error) {
 	if string(buf[0:8]) != string(JournalMagic[:]) {
 		return nil, nil
 	}
-	if crc32.Checksum(buf[0:journalCRC], crc32.MakeTable(crc32.Castagnoli)) != binary.BigEndian.Uint32(buf[journalCRC:journalHead]) {
+	full := make([]byte, disk.BlockSize)
+	var s *Super
+	var err error
+	if crc32.Checksum(buf[0:journalCRC], crc32.MakeTable(crc32.Castagnoli)) == binary.BigEndian.Uint32(buf[journalCRC:journalHead]) {
+		copy(full, buf[16:16+superEncLen])
+		s, err = decodeSuper(full)
+	} else if crc32.Checksum(buf[0:journalCRCV1], crc32.MakeTable(crc32.Castagnoli)) == binary.BigEndian.Uint32(buf[journalCRCV1:journalHeadV1]) && allZero(buf[144:journalCRC]) {
+		// v1 老日志（144 字节，没有钥匙槽）：钥匙槽部分留给调用方从现有超级块补。
+		copy(full, buf[16:160])
+		s, err = decodeSuperHead(full)
+	} else {
 		return nil, fmt.Errorf("%w: 事务日志校验失败", ErrCorrupt)
 	}
-	full := make([]byte, disk.BlockSize)
-	copy(full, buf[16:160])
-	s, err := decodeSuper(full)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +264,40 @@ func (fs *FS) readSuper() (*Super, error) {
 		return nil, fmt.Errorf("%w: 两个超级块都不可用", ErrCorrupt)
 	}
 	return best, nil
+}
+
+// readSuperSlots 把两个槽里能解出来的超级块都返回（按代次从新到旧）。
+// 根节点坏掉时的"回退一个代次"要靠它：另一个槽里通常还留着上一代的根指针。
+func (fs *FS) readSuperSlots() []*Super {
+	var out []*Super
+	buf := make([]byte, disk.BlockSize)
+	for _, slot := range []uint64{SuperA, SuperB} {
+		if err := fs.dev.ReadRaw(slot, buf); err != nil {
+			continue
+		}
+		s, err := decodeSuper(buf)
+		if err != nil {
+			continue
+		}
+		dup := false
+		for _, o := range out {
+			if o.Gen == s.Gen {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, s)
+		}
+	}
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j].Gen > out[i].Gen {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
 }
 
 func (fs *FS) writeSuper() error {
@@ -239,7 +348,10 @@ func Format(dev disk.BlockIO, opt FormatOptions) (*FS, error) {
 		sup.Flags |= FlagDedup
 	}
 	if opt.Replicas == 2 {
-		sup.Flags |= FlagReplicas
+		sup.Flags |= FlagReplicas | FlagMetaMirror
+		if sup.Version < 2 {
+			sup.Version = 2
+		}
 	}
 	if opt.Casefold {
 		sup.Flags |= FlagCasefold
@@ -247,15 +359,26 @@ func Format(dev disk.BlockIO, opt FormatOptions) (*FS, error) {
 	copy(sup.Label[:], opt.Label)
 
 	var sealer *disk.Sealer
+	var vkey []byte
 	if opt.Passphrase != "" {
 		rand.Read(sup.Salt[:])
 		sup.KDFIter = 120000
-		sup.Flags |= FlagEncrypted
-		key := disk.DeriveKey(opt.Passphrase, sup.Salt[:], int(sup.KDFIter))
-		var err error
-		sealer, err = disk.NewSealer(key)
+		sup.Flags |= FlagEncrypted | FlagKeySlot
+		sup.Version = 2
+		// 数据密钥单独随机生成，再用口令派生的 KEK 包住放进钥匙槽：
+		// 换口令只重包 32 字节，数据块不用整卷重写。
+		vkey = make([]byte, 32)
+		rand.Read(vkey)
+		kek := disk.DeriveKey(opt.Passphrase, sup.Salt[:], int(sup.KDFIter))
+		nonce, wrapped, err := wrapKey(kek, vkey)
 		if err != nil {
 			return nil, err
+		}
+		sup.KeyNonce, sup.WrappedKey = nonce, wrapped
+		var err2 error
+		sealer, err2 = disk.NewSealer(vkey)
+		if err2 != nil {
+			return nil, err2
 		}
 	} else {
 		sealer, _ = disk.NewSealer(nil)
@@ -266,6 +389,7 @@ func Format(dev disk.BlockIO, opt FormatOptions) (*FS, error) {
 		dev:    dev,
 		sup:    sup,
 		sealer: sealer,
+		vkey:   vkey,
 		used:   newBitset(opt.SizeBlocks),
 	}
 	fs.tree = newTreeOn(fs)
