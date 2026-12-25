@@ -27,6 +27,6 @@ for arch in amd64 arm64; do
 done
 
 # 校验和随产物一起发，下载后可直接核对
-( cd "$OUT" && { command -v sha256sum >/dev/null && sha256sum mxfs-* || shasum -a 256 mxfs-*; } > SHA256SUMS )
+( cd "$OUT" && { command -v sha256sum >/dev/null && sha256sum mxfs-* MergeXFS-Studio-*.exe || shasum -a 256 mxfs-* MergeXFS-Studio-*.exe; } > SHA256SUMS )
 echo "--- 产物 ---"
 ls -lh "$OUT"

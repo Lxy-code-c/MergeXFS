@@ -14,6 +14,8 @@ Get-FileHash .\mxfs-windows-amd64.exe -Algorithm SHA256
 ```
 
 预期：哈希与 Release 里 `SHA256SUMS` 的 `mxfs-windows-amd64.exe` 那行一致。
+包里那个 `MergeXFS-Studio.exe` 就是 Release 的 `MergeXFS-Studio-amd64.exe`（只改了名字，字节完全一致），
+核对时对 `MergeXFS-Studio-amd64.exe` 那一行即可（应为 `f099c910…` 开头）。
 
 ---
 
