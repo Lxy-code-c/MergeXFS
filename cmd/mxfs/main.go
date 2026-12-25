@@ -403,7 +403,6 @@ func cmdInfo(f *fs.FS) error {
 		humanBytes(int64(total)*disk.BlockSize), humanBytes(int64(used)*disk.BlockSize),
 		100*float64(used)/float64(total), humanBytes(int64(free)*disk.BlockSize))
 	fmt.Printf("  树节点    : %s\n", metaMirrorText(sup.Flags&fs.FlagMetaMirror != 0))
-	fmt.Printf("  树节点    : %s\n", metaMirrorText(sup.Flags&fs.FlagMetaMirror != 0))
 	fmt.Printf("  特性      : 压缩=%v 去重=%v 副本=%v 加密=%v\n",
 		sup.Flags&fs.FlagCompress != 0, sup.Flags&fs.FlagDedup != 0,
 		sup.Flags&fs.FlagReplicas != 0, sup.Encrypted())
