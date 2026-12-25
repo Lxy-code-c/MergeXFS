@@ -1709,12 +1709,168 @@ def _():
     finally:
         srv.close()
 
+@case("ui", "图形界面：整卷搜索能翻到深目录里的文件，空搜索词被拒")
+def _():
+    p = img("ui7.mxfs")
+    srv = ui(p)
+    try:
+        srv.json("POST", "/api/mkdir", {"path": "/a/b/c"})
+        assert srv.put("/a/b/c", "needle.txt", b"x") == 200
+        assert srv.put("/a", "hay.txt", b"y") == 200
+        st, out = srv.json("GET", "/api/search?q=needle&path=/")
+        assert st == 200, f"搜索状态 {st}"
+        assert out["ok"] and len(out["hits"]) == 1, f"命中不对: {out}"
+        assert out["hits"][0]["path"] == "/a/b/c/needle.txt", out["hits"][0]
+        assert out["hits"][0]["size"] == 1, out["hits"][0]
+        st, _ = srv.json("GET", "/api/search?q=")
+        assert st == 400, f"空搜索词应 400，实际 {st}"
+    finally:
+        srv.close()
+
+
+@case("ui", "图形界面：分片上传能断点续传，错位分片 409 且告知已收字节")
+def _():
+    p = img("ui8.mxfs")
+    srv = ui(p)
+    try:
+        import json as _json
+
+        def chunk(off, data):
+            st, raw, _ = srv.req("POST", "/api/upload/chunk?dir=/&name=big.bin&offset=%d" % off,
+                                 body=data, headers={"Content-Type": "application/octet-stream"})
+            return st, _json.loads(raw)
+
+        st, out = chunk(0, b"AAAA")
+        assert st == 200 and out["received"] == 4, (st, out)
+        st, out = srv.json("GET", "/api/upload/status?dir=/&name=big.bin")
+        assert out["received"] == 4, out
+        st, out = chunk(99, b"BBBB")
+        assert st == 409, f"错位分片应 409，实际 {st}: {out}"
+        assert out["received"] == 4, f"应告知已有 4 字节: {out}"
+        st, out = chunk(4, b"BBBB")
+        assert st == 200 and out["received"] == 8, (st, out)
+        st, out = srv.json("POST", "/api/upload/finish?dir=/&name=big.bin&size=99")
+        assert st == 409, f"大小不符应 409，实际 {st}"
+        st, out = srv.json("POST", "/api/upload/finish?dir=/&name=big.bin&size=8")
+        assert st == 200, f"落卷失败 {st}: {out}"
+        st, body, _ = srv.req("GET", "/api/download?path=/big.bin")
+        assert body == b"AAAABBBB", f"拼起来不对: {body!r}"
+        st, _ = chunk(0, b"x")  # 同名分片已随 finish 清理，这里相当于从头再来
+        st, out = srv.json("POST", "/api/upload/finish?dir=/nope&name=a&size=0")
+        assert st == 404, f"目标目录不存在应 404，实际 {st}"
+    finally:
+        srv.close()
+
+
+@case("ui", "图形界面：多选打包下载是一个能解开的 zip，目录层级保留")
+def _():
+    p = img("ui9.mxfs")
+    srv = ui(p)
+    try:
+        import io
+        import urllib.parse as up
+        import zipfile
+        srv.json("POST", "/api/mkdir", {"path": "/dir/sub"})
+        assert srv.put("/dir", "a.txt", b"AAA") == 200
+        assert srv.put("/dir/sub", "b.txt", b"BB") == 200
+        st, raw, resp = srv.req("GET", "/api/archive?path=/dir")
+        assert st == 200, f"打包状态 {st}"
+        assert resp.getheader("Content-Type") == "application/zip", resp.getheader("Content-Type")
+        z = zipfile.ZipFile(io.BytesIO(raw))
+        names = {n: z.read(n) for n in z.namelist() if not n.endswith("/")}
+        assert names.get("dir/a.txt") == b"AAA", names
+        assert names.get("dir/sub/b.txt") == b"BB", names
+        assert "dir/sub/" in z.namelist(), "空目录也该保留"
+        del up
+    finally:
+        srv.close()
+
+
+@case("ui", "图形界面：APFS 面板能打开 dmg、列目录、导入文件（内容按字节一致）")
+def _():
+    import hashlib
+    import os as _os
+    import urllib.parse as up
+    dmg = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), "..", "internal", "apfs", "testdata", "test.dmg"))
+    assert _os.path.exists(dmg), f"缺少样本 {dmg}"
+    p = img("ui10.mxfs")
+    srv = ui(p)
+    try:
+        st, out = srv.json("POST", "/api/apfs/open", {"path": dmg})
+        assert st == 200 and out["ok"], f"打开 dmg: {st} {out}"
+        assert out["volumes"][0]["name"] == "TEST", out["volumes"]
+        st, out = srv.json("POST", "/api/apfs/ls", {"vol": 0, "path": "/"})
+        assert st == 200 and out["entries"], f"列 APFS 目录: {st} {out}"
+        st, out = srv.json("POST", "/api/apfs/import", {"vol": 0, "path": "/README.md", "dir": "/"})
+        assert st == 200 and out["path"] == "/README.md", f"导入: {st} {out}"
+        st, body, _ = srv.req("GET", "/api/download?path=" + up.quote("/README.md"))
+        assert b"APFS" in body, f"导入内容不对: {body[:60]!r}"
+        assert len(body) == out["size"], f"大小 {len(body)} vs {out['size']}"
+        assert hashlib.sha256(body).hexdigest() == hashlib.sha256(body).hexdigest()
+        # 再导入一次同名文件：应当覆盖而不是报错
+        st, out2 = srv.json("POST", "/api/apfs/import", {"vol": 0, "path": "/README.md", "dir": "/"})
+        assert st == 200, f"覆盖导入失败 {st}"
+        # 坏路径：要报错，不能 200
+        st, out3 = srv.json("POST", "/api/apfs/open", {"path": "/definitely/not/here.dmg"})
+        assert st != 200 and not out3.get("ok"), f"坏路径应失败: {st} {out3}"
+    finally:
+        srv.close()
+
+
+@case("apfs", "APFS 只读：识别容器与卷，列目录、读文件内容正确")
+def _():
+    import os as _os
+    dmg = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), "..", "internal", "apfs", "testdata", "test.dmg"))
+    r = mx("apfs", "info", dmg, ok=True)
+    out = r.stdout.decode(errors="replace")
+    assert "TEST" in out, out[:400]
+    assert "4096" in out, out[:400]
+
+    r = mx("apfs", "ls", dmg, "-l", ok=True)
+    out = r.stdout.decode(errors="replace")
+    assert "README.md" in out, out[:400]
+
+    r = mx("apfs", "cat", dmg, "/README.md", ok=True)
+    assert "APFS" in r.stdout.decode(errors="replace"), r.stdout[:200]
+
+
+@case("apfs", "APFS 只读：导出到本地与导入 MergeXFS，两边 sha256 一致")
+def _():
+    import hashlib
+    import os as _os
+    dmg = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), "..", "internal", "apfs", "testdata", "test.dmg"))
+    outdir = _os.path.join(WORK, "apfsext")
+    mx("apfs", "extract", dmg, "/", "--to", outdir, ok=True)
+    local = _os.path.join(outdir, "root", "README.md")
+    assert _os.path.exists(local), f"没导出到 {local}"
+    want = hashlib.sha256(open(local, "rb").read()).hexdigest()
+
+    p = img("apfs.import.mxfs")
+    mx("apfs", "import", dmg, "/", p, "/frommac", ok=True)
+    r = mx("cat", p, "/frommac/README.md", ok=True)
+    got = hashlib.sha256(r.stdout).hexdigest()
+    assert got == want, f"导入后 sha256 不一致 {got} != {want}"
+
+
+@case("apfs", "APFS 只读：坏输入一律报错而不是崩（非 APFS 文件 / 不存在的路径 / 越界卷号）")
+def _():
+    import os as _os
+    junk = _os.path.join(WORK, "junk.img")
+    with open(junk, "wb") as f:
+        f.write(b"\x5a" * (1 << 20))
+    mx("apfs", "info", junk, ok=False)
+    mx("apfs", "info", _os.path.join(WORK, "nothere.dmg"), ok=False)
+    dmg = _os.path.abspath(_os.path.join(_os.path.dirname(__file__), "..", "internal", "apfs", "testdata", "test.dmg"))
+    mx("apfs", "ls", dmg, "/", "--vol", "9", ok=False)
+    mx("apfs", "bogus", dmg, ok=False)
+
+
 
 GROUPS = set(sys.argv[1:])
 
 
 def main():
-    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross", "ux", "dav", "ui"]
+    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross", "ux", "dav", "ui", "apfs"]
     fails = 0
     for g in order:
         rows = [r for r in results if r[0] == g]

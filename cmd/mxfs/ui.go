@@ -11,7 +11,11 @@ package main
 //   - 除 GET /api/* 是只读外，所有改卷操作必须是 POST，并校验 Origin/Host 防 CSRF。
 
 import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"mergexfs/internal/apfs"
 	"mergexfs/internal/disk"
 	ifs "mergexfs/internal/fs"
 )
@@ -52,6 +57,11 @@ type uiServer struct {
 	hosts    map[string]bool // 允许的 Host（防 DNS rebinding）
 	port     string
 	wildcard bool
+
+	// APFS 只读浏览：同一时刻只开一个容器，换盘时先关旧的。
+	apfsMu   sync.Mutex
+	apfsCt   *apfs.Container
+	apfsPath string
 }
 
 func cmdUI(args []string) error {
@@ -126,7 +136,23 @@ func cmdUI(args []string) error {
 		}
 	}
 	if imgPath == "" {
-		return fmt.Errorf("用法: mxfs ui <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--pass 口令] [--ro]")
+		// 双击 exe（或直接敲 `mxfs ui`）也该能用：默认在用户目录下开一个 Studio 卷。
+		// 这是"把它做成一个真应用"的最后一步——不该逼人先想好镜像路径。
+		home, herr := os.UserHomeDir()
+		if herr != nil || home == "" {
+			home = "."
+		}
+		base := filepath.Join(home, "MergeXFS")
+		if err := os.MkdirAll(base, 0o755); err != nil {
+			return fmt.Errorf("建目录 %s: %w", base, err)
+		}
+		imgPath = filepath.Join(base, "studio.mxfs")
+		if _, err := os.Stat(imgPath); err != nil {
+			create = true
+			fmt.Printf("没有指定镜像，使用默认卷：%s（新建）\n", imgPath)
+		} else {
+			fmt.Printf("没有指定镜像，使用默认卷：%s\n", imgPath)
+		}
 	}
 
 	exists := true
@@ -173,6 +199,7 @@ func cmdUI(args []string) error {
 		dev.Close()
 		return err
 	}
+	sweepStaleParts()
 	s := &uiServer{vfs: vfs, dev: dev, path: imgPath, ro: ro, create: !exists, addr: addr, user: user, pass: httpPass}
 	// 非回环监听必须带口令：这里能直接读写你的卷。
 	if !isLoopback(addr) && (user == "" || httpPass == "") {
@@ -300,6 +327,21 @@ func (s *uiServer) wrap(h http.Handler) http.Handler {
 	})
 }
 
+// sweepStaleParts 删掉 24 小时前没后续的分片临时文件，
+// 否则用户上传到大半取消一次，临时目录里就永远躺着半截文件。
+func sweepStaleParts() {
+	ents, err := filepath.Glob(filepath.Join(os.TempDir(), "mxfs-up-*.part"))
+	if err != nil {
+		return
+	}
+	cut := time.Now().Add(-24 * time.Hour)
+	for _, p := range ents {
+		if fi, err := os.Stat(p); err == nil && fi.ModTime().Before(cut) {
+			_ = os.Remove(p)
+		}
+	}
+}
+
 // routes 组装路由并套上认证/同源/Host 校验（测试也走这一份，避免两套逻辑）。
 func (s *uiServer) routes() http.Handler {
 	mux := http.NewServeMux()
@@ -308,6 +350,14 @@ func (s *uiServer) routes() http.Handler {
 	mux.HandleFunc("/api/ls", s.apiList)
 	mux.HandleFunc("/api/download", s.apiDownload)
 	mux.HandleFunc("/api/upload", s.apiUpload)
+	mux.HandleFunc("/api/upload/chunk", s.apiUploadChunk)
+	mux.HandleFunc("/api/upload/status", s.apiUploadStatus)
+	mux.HandleFunc("/api/upload/finish", s.apiUploadFinish)
+	mux.HandleFunc("/api/search", s.apiSearch)
+	mux.HandleFunc("/api/archive", s.apiArchive)
+	mux.HandleFunc("/api/apfs/open", s.apiAPFSOpen)
+	mux.HandleFunc("/api/apfs/ls", s.apiAPFSList)
+	mux.HandleFunc("/api/apfs/import", s.apiAPFSImport)
 	mux.HandleFunc("/api/mkdir", s.apiMkdir)
 	mux.HandleFunc("/api/rename", s.apiRename)
 	mux.HandleFunc("/api/copy", s.apiCopy)
@@ -376,6 +426,17 @@ func (s *uiServer) index(w http.ResponseWriter, r *http.Request) {
 }
 
 // ---- 小工具 ----
+
+func writeJSONStatus(w http.ResponseWriter, code int, v any) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, `{"ok":false,"error":"编码失败"}`, http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_, _ = w.Write(b)
+}
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -959,4 +1020,479 @@ func davEscape(s string) string {
 		fmt.Fprintf(&b, "%%%02X", c)
 	}
 	return b.String()
+}
+
+// ---- 卷内搜索 ----
+
+type searchHit struct {
+	Path  string `json:"path"`
+	Dir   bool   `json:"dir"`
+	Size  uint64 `json:"size"`
+	Mtime int64  `json:"mtime"`
+}
+
+// apiSearch 递归找名字包含 q 的条目。
+// 限制：最多 maxHits 条、最多 maxDepth 层、最多扫 maxNodes 个目录，避免有人搜一个空串把整卷翻一遍。
+func (s *uiServer) apiSearch(w http.ResponseWriter, r *http.Request) {
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	start := cleanUIPath(r.URL.Query().Get("path"))
+	if q == "" {
+		fail(w, http.StatusBadRequest, errors.New("搜索词不能为空"))
+		return
+	}
+	if len([]rune(q)) > 128 {
+		fail(w, http.StatusBadRequest, errors.New("搜索词太长（最多 128 个字）"))
+		return
+	}
+	const maxHits, maxDepth, maxNodes = 300, 24, 20000
+	needle := strings.ToLower(q)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if in, err := s.vfs.Stat(start); err != nil {
+		failErr(w, err)
+		return
+	} else if !in.IsDir() {
+		fail(w, http.StatusBadRequest, errors.New("搜索起点不是目录"))
+		return
+	}
+
+	var hits []searchHit
+	type item struct {
+		p     string
+		depth int
+	}
+	queue := []item{{start, 0}}
+	nodes := 0
+	truncated := false
+	for len(queue) > 0 && len(hits) < maxHits && nodes < maxNodes {
+		cur := queue[0]
+		queue = queue[1:]
+		nodes++
+		ents, err := s.vfs.List(cur.p)
+		if err != nil {
+			continue // 单个目录读不了不该让整次搜索失败
+		}
+		for _, e := range ents {
+			p := path.Join(cur.p, e.Name)
+			if strings.Contains(strings.ToLower(e.Name), needle) {
+				hits = append(hits, searchHit{Path: p, Dir: e.Type == ifs.TypeDir, Size: uint64(0), Mtime: 0})
+				if len(hits) >= maxHits {
+					truncated = true
+					break
+				}
+			}
+			if e.Type == ifs.TypeDir && cur.depth+1 < maxDepth {
+				queue = append(queue, item{p, cur.depth + 1})
+			}
+		}
+	}
+	if nodes >= maxNodes {
+		truncated = true
+	}
+	// 补上大小与时间（列表接口不返回，这里逐个 stat；只在命中项上做，代价可控）
+	if in, err := s.vfs.Stat(start); err == nil && in.IsDir() {
+		for i := range hits {
+			if st, err := s.vfs.Stat(hits[i].Path); err == nil {
+				hits[i].Size = st.Size
+				hits[i].Mtime = st.Mtime
+			}
+		}
+	}
+	writeJSON(w, map[string]any{"ok": true, "hits": hits, "truncated": truncated, "scanned": nodes})
+}
+
+// ---- 分片上传（断点续传） ----
+//
+// 浏览器把大文件切成 4 MiB 一片：POST /api/upload/chunk?dir=&name=&offset=
+// 服务端把片追加到临时文件，offset 必须等于已收字节数（否则 409 并告知已有多少）。
+// 传完 POST /api/upload/finish?dir=&name=&size= 才真正写进卷。
+// 中途断网/刷新页面，重发时先 GET /api/upload/status 拿到已收字节，从那里续。
+
+// uploadPartPath 把 (卷, 目录, 文件名) 映射到一个临时文件；不把名字拼进路径，
+// 避免奇怪字符影响路径（同时天然防止穿越）。
+//
+// 卷路径必须参与哈希：否则两个不同的卷上传同目录同名文件会共用同一个 .part，
+// 续传时把别人的字节当成自己的（审计里就是被这个咬到的）。
+func (s *uiServer) uploadPartPath(dir, name string) string {
+	h := sha256.Sum256([]byte(s.path + "\x00" + dir + "\x00" + name))
+	return filepath.Join(os.TempDir(), "mxfs-up-"+hex.EncodeToString(h[:8])+".part")
+}
+
+func (s *uiServer) uploadParams(r *http.Request) (dir, name, target string, err error) {
+	dir = cleanUIPath(r.URL.Query().Get("dir"))
+	name = r.URL.Query().Get("name")
+	if name == "" {
+		return "", "", "", errors.New("缺少 name")
+	}
+	if strings.ContainsAny(name, "/\\") || name == "." || name == ".." {
+		return "", "", "", errors.New("文件名不合法")
+	}
+	return dir, name, path.Join(dir, name), nil
+}
+
+func (s *uiServer) apiUploadStatus(w http.ResponseWriter, r *http.Request) {
+	dir, name, _, err := s.uploadParams(r)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	part := s.uploadPartPath(dir, name)
+	var received int64
+	if fi, err := os.Stat(part); err == nil {
+		received = fi.Size()
+	}
+	writeJSON(w, map[string]any{"ok": true, "received": received})
+}
+
+func (s *uiServer) apiUploadChunk(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		fail(w, http.StatusMethodNotAllowed, errors.New("分片要用 POST"))
+		return
+	}
+	if err := s.needWritable(); err != nil {
+		fail(w, http.StatusForbidden, err)
+		return
+	}
+	dir, name, _, err := s.uploadParams(r)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	off, perr := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
+	if perr != nil || off < 0 {
+		fail(w, http.StatusBadRequest, errors.New("offset 不合法"))
+		return
+	}
+	s.mu.Lock()
+	in, serr := s.vfs.Stat(dir)
+	s.mu.Unlock()
+	if serr != nil {
+		fail(w, http.StatusNotFound, errors.New("目标目录不存在: "+dir))
+		return
+	}
+	if !in.IsDir() {
+		fail(w, http.StatusBadRequest, errors.New("目标不是目录: "+dir))
+		return
+	}
+	part := s.uploadPartPath(dir, name)
+	// 已有字节数必须和客户端说的 offset 对上：对不上就让他先问 status 续传，
+	// 而不是悄悄把整段写进去（那会造成文件中间缺一块、内容看着正常其实坏了）。
+	var have int64
+	if fi, err := os.Stat(part); err == nil {
+		have = fi.Size()
+	}
+	if off != have {
+		writeJSONStatus(w, http.StatusConflict, map[string]any{"ok": false, "error": fmt.Sprintf("分片位置不对：服务端已有 %d 字节", have), "received": have})
+		return
+	}
+	f, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, fmt.Errorf("打开临时文件: %w", err))
+		return
+	}
+	if _, err := f.Seek(off, io.SeekStart); err != nil {
+		f.Close()
+		fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	n, cpErr := io.Copy(f, r.Body)
+	cerr := f.Close()
+	if cpErr != nil || cerr != nil {
+		fail(w, http.StatusInternalServerError, fmt.Errorf("写入分片: %v", cpErr))
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "received": off + n})
+}
+
+func (s *uiServer) apiUploadFinish(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		fail(w, http.StatusMethodNotAllowed, errors.New("finish 要用 POST"))
+		return
+	}
+	if err := s.needWritable(); err != nil {
+		fail(w, http.StatusForbidden, err)
+		return
+	}
+	dir, _, target, err := s.uploadParams(r)
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	want, perr := strconv.ParseInt(r.URL.Query().Get("size"), 10, 64)
+	if perr != nil || want < 0 {
+		fail(w, http.StatusBadRequest, errors.New("size 不合法"))
+		return
+	}
+	pp := s.uploadPartPath(dir, r.URL.Query().Get("name"))
+	fi, err := os.Stat(pp)
+	if err != nil {
+		fail(w, http.StatusNotFound, errors.New("没有找到这次上传的分片（可能已被清理，请重新上传）"))
+		return
+	}
+	if fi.Size() != want {
+		fail(w, http.StatusConflict, fmt.Errorf("分片合计 %d 字节，与声明的 %d 不一致（请从断点续传处重试）", fi.Size(), want))
+		return
+	}
+	f, err := os.Open(pp)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.mu.Lock()
+	if _, err := s.vfs.Stat(dir); err != nil {
+		s.mu.Unlock()
+		f.Close()
+		fail(w, http.StatusNotFound, errors.New("目标目录不存在: "+dir))
+		return
+	}
+	n, werr := s.vfs.WriteFrom(target, f)
+	s.mu.Unlock()
+	f.Close()
+	if werr != nil {
+		failErr(w, werr)
+		return
+	}
+	_ = os.Remove(pp)
+	writeJSON(w, map[string]any{"ok": true, "path": target, "size": n})
+}
+
+// ---- 批量打包下载 ----
+//
+// GET /api/archive?path=/a&path=/b/dir …… 直接把选中的条目打成一个 zip 流出去。
+// 用标准库 archive/zip 的流式模式（不占内存、不落临时文件），目录会自动递归。
+func (s *uiServer) apiArchive(w http.ResponseWriter, r *http.Request) {
+	paths := r.URL.Query()["path"]
+	if len(paths) == 0 {
+		fail(w, http.StatusBadRequest, errors.New("至少选一个条目"))
+		return
+	}
+	if len(paths) > 500 {
+		fail(w, http.StatusBadRequest, errors.New("一次最多打包 500 个条目"))
+		return
+	}
+	s.mu.Lock()
+	// 先把要打包的条目全部确定下来（名称、是否是目录），再放手写流，
+	// 免得写 zip 的过程中卷被别的请求改了。
+	type item struct {
+		rel  string
+		path string
+		dir  bool
+	}
+	var items []item
+	var walk func(p, rel string, depth int) error
+	walk = func(p, rel string, depth int) error {
+		if depth > 64 {
+			return nil
+		}
+		in, err := s.vfs.Stat(p)
+		if err != nil {
+			return err
+		}
+		if !in.IsDir() {
+			items = append(items, item{rel: rel, path: p})
+			return nil
+		}
+		items = append(items, item{rel: rel + "/", path: p, dir: true}) // 保留空目录
+		ents, err := s.vfs.List(p)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			if err := walk(path.Join(p, e.Name), rel+"/"+e.Name, depth+1); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, raw := range paths {
+		p := cleanUIPath(raw)
+		base := path.Base(p)
+		if p == "/" {
+			base = "root"
+		}
+		if err := walk(p, base, 0); err != nil {
+			s.mu.Unlock()
+			failErr(w, err)
+			return
+		}
+	}
+	s.mu.Unlock()
+
+	name := fmt.Sprintf("mxfs-%s.zip", time.Now().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+davEscape(name))
+	w.Header().Set("Cache-Control", "no-store")
+	zw := zip.NewWriter(w)
+	defer zw.Close()
+	for _, it := range items {
+		if it.dir {
+			if _, err := zw.Create(it.rel); err != nil {
+				return
+			}
+			continue
+		}
+		fh := &zip.FileHeader{Name: it.rel, Method: zip.Deflate}
+		fh.Modified = time.Now()
+		dst, err := zw.CreateHeader(fh)
+		if err != nil {
+			return
+		}
+		// 边读边写：单个大文件也不会把内存吃满
+		s.mu.Lock()
+		_, rerr := s.vfs.ReadTo(it.path, &writerOnly{dst})
+		s.mu.Unlock()
+		if rerr != nil {
+			return
+		}
+	}
+}
+
+// writerOnly 把 io.Writer 收窄，避免 ReadTo 走到需要 ReaderFrom 的快路径时行为不一致。
+type writerOnly struct{ w io.Writer }
+
+func (x *writerOnly) Write(p []byte) (int, error) { return x.w.Write(p) }
+
+// ---- APFS 只读浏览（Studio 的「外接磁盘」面板） ----
+//
+// 三件套：open 打开一块盘/一个 dmg，ls 列目录，import 把 APFS 里的文件写进 MergeXFS 卷。
+// 打开与浏览全程只读；import 只往 MergeXFS 卷写，绝不回写 APFS 盘。
+
+type apfsOpenReq struct {
+	Path       string `json:"path"`
+	Passphrase string `json:"passphrase"`
+}
+
+func (s *uiServer) apiAPFSOpen(w http.ResponseWriter, r *http.Request) {
+	var req apfsOpenReq
+	if err := decodeJSON(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	req.Path = strings.TrimSpace(req.Path)
+	if req.Path == "" {
+		fail(w, http.StatusBadRequest, errors.New("请填写盘/镜像路径"))
+		return
+	}
+	s.apfsMu.Lock()
+	defer s.apfsMu.Unlock()
+	if s.apfsCt != nil {
+		_ = s.apfsCt.Close()
+		s.apfsCt = nil
+		s.apfsPath = ""
+	}
+	ct, err := apfs.Open(req.Path, apfs.Options{Passphrase: req.Passphrase})
+	if err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	s.apfsCt = ct
+	s.apfsPath = req.Path
+	vols := ct.Volumes()
+	writeJSON(w, map[string]any{
+		"ok":        true,
+		"name":      filepath.Base(req.Path),
+		"path":      req.Path,
+		"size":      ct.Size(),
+		"blockSize": ct.BlockSize(),
+		"platform":  apfs.PlatformSupport(),
+		"notes":     ct.Notes(),
+		"volumes":   vols,
+	})
+}
+
+type apfsLsReq struct {
+	Vol  int    `json:"vol"`
+	Path string `json:"path"`
+}
+
+func (s *uiServer) apiAPFSList(w http.ResponseWriter, r *http.Request) {
+	var req apfsLsReq
+	if err := decodeJSON(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	s.apfsMu.Lock()
+	defer s.apfsMu.Unlock()
+	if s.apfsCt == nil {
+		fail(w, http.StatusConflict, errors.New("还没有打开 APFS 盘"))
+		return
+	}
+	ents, err := s.apfsCt.List(req.Vol, req.Path)
+	if err != nil {
+		failErr(w, err)
+		return
+	}
+	out := make([]map[string]any, 0, len(ents))
+	for _, e := range ents {
+		out = append(out, map[string]any{
+			"name": e.Name, "dir": e.Dir, "link": e.Link, "size": e.Size, "mtime": e.Mtime,
+		})
+	}
+	writeJSON(w, map[string]any{"ok": true, "path": req.Path, "entries": out})
+}
+
+type apfsImportReq struct {
+	Vol  int    `json:"vol"`
+	Path string `json:"path"`
+	Dir  string `json:"dir"`
+}
+
+func (s *uiServer) apiAPFSImport(w http.ResponseWriter, r *http.Request) {
+	var req apfsImportReq
+	if err := decodeJSON(r, &req); err != nil {
+		fail(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := s.needWritable(); err != nil {
+		fail(w, http.StatusForbidden, err)
+		return
+	}
+	s.apfsMu.Lock()
+	ct := s.apfsCt
+	s.apfsMu.Unlock()
+	if ct == nil {
+		fail(w, http.StatusConflict, errors.New("还没有打开 APFS 盘"))
+		return
+	}
+	st, err := ct.Stat(req.Vol, req.Path)
+	if err != nil {
+		failErr(w, err)
+		return
+	}
+	if st.Type == "dir" {
+		fail(w, http.StatusBadRequest, errors.New("这里只导入单个文件；整个目录请用命令行 mxfs apfs import"))
+		return
+	}
+	if st.Size > 4<<30 {
+		fail(w, http.StatusBadRequest, fmt.Errorf("这个文件 %s，超过 4 GiB，请用命令行 mxfs apfs import 导", humanBytes(int64(st.Size))))
+		return
+	}
+	dir := cleanUIPath(req.Dir)
+	name := path.Base(strings.ReplaceAll(req.Path, "\\", "/"))
+	if name == "" || name == "/" || name == "." {
+		fail(w, http.StatusBadRequest, errors.New("路径里取不到文件名"))
+		return
+	}
+	target := path.Join(dir, name)
+
+	// 边读边写：先读进内存（≤4 GiB 上限已挡），再一次性落卷。
+	// 这样不会因为读 APFS 中途出错，在卷里留下半截文件。
+	buf := &bytes.Buffer{}
+	if _, err := ct.Read(req.Vol, req.Path, buf); err != nil {
+		failErr(w, err)
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.vfs.Stat(dir); err != nil {
+		fail(w, http.StatusNotFound, errors.New("目标目录不存在: "+dir))
+		return
+	}
+	n, werr := s.vfs.WriteFrom(target, bytes.NewReader(buf.Bytes()))
+	if werr != nil {
+		failErr(w, werr)
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true, "path": target, "name": name, "size": n})
 }

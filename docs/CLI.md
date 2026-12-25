@@ -38,11 +38,35 @@ mxfs mkfs vault.mxfs --size 4G --pass '正确马电池订书钉'
 不想敲命令就看界面：`mxfs ui <镜像>` 会在本机起一个小服务并自动打开浏览器，文件列表、拖拽上传、预览、快照、体检、扩容都在里面。默认只监听 `127.0.0.1`，界面的完整说明见 [UI.md](UI.md)。
 
 ```bash
+mxfs ui                                 # 不给镜像：用 ~/MergeXFS/studio.mxfs（没有就新建）
 mxfs ui disk.mxfs                       # 打开已有卷（http://127.0.0.1:8388/）
 mxfs ui new.mxfs --create --size 4G     # 卷不存在就新建
 mxfs ui vault.mxfs --pass 口令 --ro      # 加密卷 + 只读给别人看
 mxfs ui disk.mxfs --addr 0.0.0.0:8388 --user me --http-pass 强口令   # 局域网共享（必须带认证）
 ```
+
+Windows 上双击 `mxfs.exe` 就是这个效果：不带参数运行会直接开界面（不是终端时仍打印帮助，不会挂住）。
+
+## 读 Mac 的 APFS 盘
+
+`mxfs apfs` 能读 APFS 容器：裸分区镜像、带 GPT/APM 的整盘镜像、压缩 `.dmg`、以及整盘设备，
+**只读，不写回源盘**。完整说明见 [APFS.md](APFS.md)。
+
+```bash
+mxfs apfs info   disk.dmg                 # 这块盘里有几个卷
+mxfs apfs ls     disk.dmg / -l            # 列根目录（-l 带大小与时间）
+mxfs apfs cat    disk.dmg /README.md      # 打印一个文件
+mxfs apfs extract disk.dmg /Users/me --to ./导出    # 导到本地目录
+mxfs apfs import  disk.dmg /Users/me my.mxfs /frommac   # 整棵搬进 MergeXFS 卷
+mxfs apfs snaps  disk.dmg                 # 快照列表
+```
+
+| 开关 | 说明 |
+|---|---|
+| `--vol N` | 第几个卷（默认 0） |
+| `--pass 口令` | 加密 dmg 的口令（FileVault 加密的 APFS 卷本版本读不了） |
+| `--all` | 连 `.` 开头的隐藏项一起列 |
+| `--to 目录` | `extract` 的落地目录 |
 
 ## 当网络盘用（WebDAV）
 
@@ -189,6 +213,9 @@ mxfs bench <镜像> --size 32M     # 4 KiB / 64 KiB / 1 MiB 三种粒度的顺�
 | `错误: 空间不足` | 卷满 | `grow` 扩容，或 `gc` 后再试 |
 | `错误: 文件系统损坏: ... 块数据损坏（校验失败）` | 某块 CRC 不符且没有可用副本 | 有备份就恢复；`--replicas 2` 的卷会先尝试自愈 |
 | `错误: 镜像正被另一个进程使用...` | 另一个 `mxfs` 正在改同一个镜像 | 等它结束；若是被强杀残留，按提示删锁文件 |
+| `错误: 这个盘/镜像里没有可解析的 APFS 容器: ...` | 不是 APFS（HFS+/exFAT/随机文件），或分区被切坏了 | 确认盘型；压缩 dmg 才需要经 `apfs` 读，裸镜像直接读 |
+| `错误: 这是加密的 APFS 卷（FileVault），需要口令才能读；本版本不带解锁模块` | 卷是 FileVault 加密的 | 本版本读不了；在 Mac 上先解密或导出 |
+| `错误: 卷号 9 不存在（共 1 个可读卷）` | `--vol` 指到了不存在的卷 | 先 `mxfs apfs info` 看卷编号 |
 | `错误: 镜像太小，至少 64 块（256KiB）` | `--size` 太小 | 至少 256 KiB |
 | `错误: 目标大小不大于当前` | `grow` 传了更小的值 | 只支持扩容，不支持缩容 |
 

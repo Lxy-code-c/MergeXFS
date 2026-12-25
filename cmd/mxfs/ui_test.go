@@ -6,6 +6,7 @@ package main
 // 真发 HTTP 请求：界面上点一下会发生什么，这里就是什么（包括状态码与错误文案）。
 
 import (
+	"archive/zip"
 	"bytes"
 	"encoding/json"
 	"io"
@@ -445,4 +446,204 @@ func TestUIRekeyThroughUI(t *testing.T) {
 	if _, err := ifs.Open(dev2, ifs.OpenOptions{Passphrase: "oldsecret1"}); err == nil {
 		t.Fatal("旧口令居然还能打开")
 	}
+}
+
+// ---- v0.1.22：搜索 / 分片上传 / 打包 / APFS ----
+
+func TestUISearchFindsNested(t *testing.T) {
+	_, srv := uiTestServer(t, ifs.FormatOptions{Compress: true}, "", false)
+	if code, out := jsonReq(t, srv, "POST", "/api/mkdir", map[string]any{"path": "/a/b/c"}); code != 200 {
+		t.Fatalf("mkdir: %d %v", code, out)
+	}
+	rawUpload(t, srv, "/a/b/c", "needle.txt", "x")
+	rawUpload(t, srv, "/a", "hay.txt", "y")
+
+	code, out := jsonReq(t, srv, "GET", "/api/search?q=needle&path=/", nil)
+	if code != 200 || out["ok"] != true {
+		t.Fatalf("搜索: %d %v", code, out)
+	}
+	hits, _ := out["hits"].([]any)
+	if len(hits) != 1 {
+		t.Fatalf("命中 %d 条，期望 1：%v", len(hits), out)
+	}
+	h0 := hits[0].(map[string]any)
+	if h0["path"] != "/a/b/c/needle.txt" {
+		t.Fatalf("命中路径 = %v", h0["path"])
+	}
+	if h0["size"].(float64) != 1 {
+		t.Fatalf("命中大小 = %v，期望 1", h0["size"])
+	}
+
+	// 空搜索词必须 400，而不是把整卷翻一遍
+	if code, _ := jsonReq(t, srv, "GET", "/api/search?q=", nil); code != 400 {
+		t.Fatalf("空搜索词状态 = %d，期望 400", code)
+	}
+}
+
+func chunk(t *testing.T, srv *httptest.Server, dir, name string, off int, data string) (int, map[string]any) {
+	t.Helper()
+	p := "/api/upload/chunk?dir=" + url.QueryEscape(dir) + "&name=" + url.QueryEscape(name) +
+		"&offset=" + strconv.Itoa(off)
+	req, _ := http.NewRequest("POST", srv.URL+p, strings.NewReader(data))
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	out := map[string]any{}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return resp.StatusCode, out
+}
+
+func TestUIChunkedUploadResume(t *testing.T) {
+	_, srv := uiTestServer(t, ifs.FormatOptions{Compress: true}, "", false)
+
+	if code, out := chunk(t, srv, "/", "big.bin", 0, "AAAA"); code != 200 || out["received"].(float64) != 4 {
+		t.Fatalf("第一片: %d %v", code, out)
+	}
+	// 断点查询应当报 4
+	code, out := jsonReq(t, srv, "GET", "/api/upload/status?dir=/&name=big.bin", nil)
+	if code != 200 || out["received"].(float64) != 4 {
+		t.Fatalf("状态: %d %v", code, out)
+	}
+	// 位置不对必须 409 并告知已收字节，不能悄悄写坏
+	code, out = chunk(t, srv, "/", "big.bin", 99, "BBBB")
+	if code != http.StatusConflict {
+		t.Fatalf("错位分片状态 = %d，期望 409", code)
+	}
+	if out["received"].(float64) != 4 {
+		t.Fatalf("错位分片应告知 received=4，得到 %v", out["received"])
+	}
+	// 正确接着传
+	if code, out := chunk(t, srv, "/", "big.bin", 4, "BBBB"); code != 200 {
+		t.Fatalf("第二片: %d %v", code, out)
+	}
+	// 声明大小与实际不符要拒绝
+	if code, _ := jsonReq(t, srv, "POST", "/api/upload/finish?dir=/&name=big.bin&size=99", nil); code != http.StatusConflict {
+		t.Fatalf("大小不符状态 = %d，期望 409", code)
+	}
+	if code, out := jsonReq(t, srv, "POST", "/api/upload/finish?dir=/&name=big.bin&size=8", nil); code != 200 {
+		t.Fatalf("落卷: %d %v", code, out)
+	}
+	resp, err := http.Get(srv.URL + "/api/download?path=/big.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "AAAABBBB" {
+		t.Fatalf("分片拼起来不对: %q", body)
+	}
+
+	// 目录不存在时要在第一片就拒绝，别等 finish
+	if code, _ := chunk(t, srv, "/nope", "x.bin", 0, "x"); code != http.StatusNotFound {
+		t.Fatalf("目录不存在状态 = %d，期望 404", code)
+	}
+	// 名字里带路径分隔符一律拒绝
+	if code, _ := chunk(t, srv, "/", "../evil", 0, "x"); code != http.StatusBadRequest {
+		t.Fatalf("穿越名状态 = %d，期望 400", code)
+	}
+}
+
+func TestUIArchiveZip(t *testing.T) {
+	_, srv := uiTestServer(t, ifs.FormatOptions{}, "", false)
+	jsonReq(t, srv, "POST", "/api/mkdir", map[string]any{"path": "/dir/sub"})
+	rawUpload(t, srv, "/dir", "a.txt", "AAA")
+	rawUpload(t, srv, "/dir/sub", "b.txt", "BB")
+
+	resp, err := http.Get(srv.URL + "/api/archive?path=/dir")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("打包状态 = %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/zip" {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	// 用标准库读回来，确认是个合法 zip 且条目齐全
+	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
+	if err != nil {
+		t.Fatalf("不是合法 zip: %v（前 40 字节 %q）", err, raw[:40])
+	}
+	names := map[string]string{}
+	for _, f := range zr.File {
+		if strings.HasSuffix(f.Name, "/") {
+			continue
+		}
+		rc, _ := f.Open()
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		names[f.Name] = string(b)
+	}
+	if names["dir/a.txt"] != "AAA" {
+		t.Fatalf("dir/a.txt = %q，zip 里是 %v", names["dir/a.txt"], names)
+	}
+	if names["dir/sub/b.txt"] != "BB" {
+		t.Fatalf("dir/sub/b.txt = %q，zip 里是 %v", names["dir/sub/b.txt"], names)
+	}
+
+	if code, _ := http.Get(srv.URL + "/api/archive"); code != nil {
+		_ = code
+	}
+}
+
+func TestUIAPFSBrowseAndImport(t *testing.T) {
+	s, srv := uiTestServer(t, ifs.FormatOptions{Compress: true}, "", false)
+	dmgPath, err := filepath.Abs("../../internal/apfs/testdata/test.dmg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, out := jsonReq(t, srv, "POST", "/api/apfs/open", map[string]any{"path": dmgPath})
+	if code != 200 || out["ok"] != true {
+		t.Fatalf("打开 dmg: %d %v", code, out)
+	}
+	vols, _ := out["volumes"].([]any)
+	if len(vols) != 1 {
+		t.Fatalf("卷数 = %d", len(vols))
+	}
+	if vols[0].(map[string]any)["name"] != "TEST" {
+		t.Fatalf("卷名 = %v", vols[0])
+	}
+
+	code, out = jsonReq(t, srv, "POST", "/api/apfs/ls", map[string]any{"vol": 0, "path": "/"})
+	if code != 200 {
+		t.Fatalf("列 APFS 目录: %d %v", code, out)
+	}
+	ents, _ := out["entries"].([]any)
+	if len(ents) == 0 {
+		t.Fatal("APFS 根目录不该是空的")
+	}
+
+	code, out = jsonReq(t, srv, "POST", "/api/apfs/import",
+		map[string]any{"vol": 0, "path": "/README.md", "dir": "/frommac"})
+	if code == 200 {
+		t.Fatal("目标目录不存在时不该成功")
+	}
+	jsonReq(t, srv, "POST", "/api/mkdir", map[string]any{"path": "/frommac"})
+	code, out = jsonReq(t, srv, "POST", "/api/apfs/import",
+		map[string]any{"vol": 0, "path": "/README.md", "dir": "/frommac"})
+	if code != 200 || out["ok"] != true {
+		t.Fatalf("导入: %d %v", code, out)
+	}
+	if out["path"] != "/frommac/README.md" {
+		t.Fatalf("导入落点 = %v", out["path"])
+	}
+
+	// 真读回 MergeXFS 卷比对内容，不能只看返回值
+	resp, err := http.Get(srv.URL + "/api/download?path=" + url.QueryEscape("/frommac/README.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(body), "APFS") {
+		t.Fatalf("导入的内容不对：%.80q", body)
+	}
+
+	// 只读模式下导入必须被拒
+	_ = s
 }

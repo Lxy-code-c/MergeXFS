@@ -1,132 +1,182 @@
-# Windows 真机验收清单（v0.1.12）
+# Windows 真机验收清单（v0.1.22）
 
-这份清单只做一件事：在真实 Windows 上把“能不能当盘用”验一遍。
-每步都有**预期**，不符合就记下来，别改步骤顺序。
+这份清单只做一件事：在真实 Windows 11 上把「双击就能用的文件管理器」和「读 Mac 的 APFS 盘」验一遍。
+每步都有**预期**。不符合就把该步的命令和完整报错贴回来，不用自己判断是不是 bug。
 
-准备：把 `mxfs-windows-amd64.exe` 放到 `E:\MergeXFS-Test\`，工作卷也建在这里。
-在 PowerShell 里先核对哈希（可选但建议）：
+准备：建一个测试目录，把 `mxfs-windows-amd64.exe` 放进去（比如 `E:\MergeXFS-Test\`）。
 
 ```powershell
+mkdir E:\MergeXFS-Test -Force
 cd E:\MergeXFS-Test
+# 把 mxfs-windows-amd64.exe 拷进来后，先解除"从网上下载"的锁定，再核哈希
+Unblock-File .\mxfs-windows-amd64.exe
 Get-FileHash .\mxfs-windows-amd64.exe -Algorithm SHA256
-# 与 Release 里 SHA256SUMS 中 windows-amd64 那行比对
 ```
+
+预期：哈希与 Release 里 `SHA256SUMS` 的 `mxfs-windows-amd64.exe` 那行一致。
 
 ---
 
-## 1. 基本读写（1 分钟）
+## 1. 双击就开（30 秒，本轮新能力）
+
+在资源管理器里**直接双击** `mxfs-windows-amd64.exe`。
+
+预期：
+
+- 弹出一个黑色控制台窗口，打印 `MergeXFS Studio 启动中……` 和默认卷路径 `C:\Users\<你>\MergeXFS\studio.mxfs`（不存在就当场新建 256 MiB）；
+- 浏览器自动打开 `http://127.0.0.1:8388/`，看到文件列表界面；
+- **不要关那个控制台窗口**——关掉服务就停了。
+
+新建的卷在 `%USERPROFILE%\MergeXFS\studio.mxfs`；想换位置就在命令行里指定（见第 8 步）。
+
+## 2. 大目录不卡（虚拟滚动，本轮新能力）
+
+先造一批文件，再导入卷里看界面反应。另开一个 PowerShell：
 
 ```powershell
+cd E:\MergeXFS-Test
+# 造 20000 个小文件（约 20~40 秒）
+$d = ".\many"; New-Item -ItemType Directory -Force $d | Out-Null
+1..20000 | ForEach-Object { "x" | Out-File -Encoding ascii "$d\file-$_.txt" }
+.\mxfs-windows-amd64.exe import .\studio.mxfs .\many /many
+```
+
+回浏览器，进入 `/many`，预期：
+
+- 列表**立刻**出现，滚动条很长；
+- 鼠标滚轮狂滚到底，界面不白屏、不卡顿（只渲染视口里那几十行）；
+- 底栏显示这一层的项数与合计大小；
+- 打开任务管理器看这个标签页，内存不应随滚动一直涨。
+
+## 3. 多选与批量（本轮新能力）
+
+在 `/many` 里：
+
+1. 点第一行的复选框，再按住 `Shift` 点第十行 → 中间十行全选中，底部出现「已选 10 项 / 合计大小」；
+2. 点表头左侧的复选框 → 整层全选，数字变成 20000；
+3. 选 3 个文件 → 点「打包下载」→ 浏览器收到一个 `.zip`，解开后 3 个文件都在；
+4. 选 2 个文件 → 「移动到…」填 `/batch-test` → 确认后那两个文件从 `/many` 消失、在 `/batch-test` 里出现；
+5. 选 2 个文件 → 「删除」→ 有二次确认，确认后消失；
+6. 点「取消」→ 选择清空。
+
+## 4. 整卷搜索（本轮新能力）
+
+在搜索框输入 `file-19994`，按 **Enter**（要回车，不只是输入）。
+
+预期：
+
+- 顶部出现横幅「搜索：file-19994（1 项）」；
+- 结果行显示文件名**和它所在的目录** `/many`；
+- 点这一行 → 跳到 `/many` 并选中该文件；
+- 点横幅右侧的「退出搜索」回到普通目录视图。
+
+再试：输入 `zzz-不存在-zzz` 回车 → 横幅显示 0 项，不报错。
+
+## 5. 上传断点续传（本轮新能力）
+
+```powershell
+cd E:\MergeXFS-Test
+fsutil file createnew .\big20m.bin 20971520   # 20 MiB
+```
+
+在浏览器里把 `big20m.bin` 拖进窗口。
+
+预期：
+
+- 进度条走到 100%，toast 提示上传完成；
+- 列表里出现 `big20m.bin`，大小 20.0 MiB；
+- 点它的「下载」，拿回来的文件哈希与源文件一致：
+
+```powershell
+Get-FileHash .\big20m.bin, .\Downloads\big20m.bin -Algorithm SHA256
+```
+
+**真正验续传**：再拖同一个文件进来，进度条走到一半时按浏览器「停止」或刷新页面（F5），然后**再拖一次同一个文件**。
+
+预期：第二次从已收到的部分接着传（进度条起点不是 0%），最终文件完整、哈希一致；不会出现两个同名文件或损坏文件。
+
+## 6. APFS：读 Mac 的盘（本轮新能力）
+
+把任意一个 Mac 上来的 `.dmg` 放到 `E:\MergeXFS-Test\`，界面上点「外接磁盘」按钮：
+
+1. 路径填 `E:\MergeXFS-Test\你的.dmg`，口令留空，点「打开」；
+2. 预期：提示读到 N 个卷，出现卷切换下拉；
+3. 浏览目录，点文件看大小/预览；
+4. 点某一行的「导入」→ 文件进当前目录，下载出来与原文件哈希一致。
+
+命令行等价：
+
+```powershell
+.\mxfs-windows-amd64.exe apfs info .\你的.dmg
+.\mxfs-windows-amd64.exe apfs ls .\你的.dmg / -l
+.\mxfs-windows-amd64.exe apfs extract .\你的.dmg / --to .\frommac
+```
+
+预期：能列出卷名、块大小；`ls -l` 里时间是**正常年份**（不是 1970，也不是 2057）。
+若这个 dmg 是 FileVault 加密的，会明确报「这是加密的 APFS 卷（FileVault），需要口令才能读；本版本不带解锁模块」——**已知边界**，不是 bug。
+
+## 7. 窄窗口 / 手机宽度
+
+把浏览器窗口拖窄到约 400px。
+
+预期：只剩「名称 + 大小」两列；点一行弹出操作面板（打开/移动/重命名/选择/删除）；右上角 `⋯` 里能找到**上传文件、上传文件夹、新建文件夹、上一级**（窄屏下被收进面板了）。
+
+## 8. 命令行等价（不想用界面时）
+
+```powershell
+# 指定卷开界面、指定端口、不开浏览器
+.\mxfs-windows-amd64.exe ui .\t1.mxfs --addr 127.0.0.1:8399 --no-open
+
+# 基本读写
 .\mxfs-windows-amd64.exe mkfs .\t1.mxfs --size 256M --casefold
 "hello windows" | Out-File -Encoding utf8 .\a.txt
 .\mxfs-windows-amd64.exe put .\t1.mxfs .\a.txt /a.txt
 .\mxfs-windows-amd64.exe cat .\t1.mxfs /a.txt
 .\mxfs-windows-amd64.exe ls .\t1.mxfs -l /
-```
 
-预期：`cat` 输出 `hello windows`；`ls -l` 里大小、时间都对。
-
-## 2. 中文 / emoji / 255 字名字
-
-```powershell
+# 中文 / emoji / 长名字
 .\mxfs-windows-amd64.exe mkdir .\t1.mxfs /中文/二级 -p
-"x" | Out-File .\中文文件.txt -Encoding utf8
-.\mxfs-windows-amd64.exe put .\t1.mxfs .\中文文件.txt "/中文/二级/文件 🚀.txt"
+.\mxfs-windows-amd64.exe put .\t1.mxfs .\a.txt "/中文/二级/文件 🚀.txt"
 .\mxfs-windows-amd64.exe ls .\t1.mxfs /中文/二级
+
+# 体检与快照
+.\mxfs-windows-amd64.exe fsck .\t1.mxfs
+.\mxfs-windows-amd64.exe snap create .\t1.mxfs
+.\mxfs-windows-amd64.exe snap list .\t1.mxfs
 ```
 
-预期：名字原样列出来，不出现 `?` 或乱码。
+预期：中文/emoji 原样列出，不出现 `?`；`fsck` 报健康。
 
-## 3. 映射网络驱动器（关键项）
-
-开一个 PowerShell 窗口，**别关**：
+## 9. 当网络盘用（可选）
 
 ```powershell
+# 窗口 A（别关）
 .\mxfs-windows-amd64.exe webdav .\t1.mxfs --addr 127.0.0.1:8099 --user me --http-pass Test1234!
-```
 
-另开一个 PowerShell：
-
-```powershell
+# 窗口 B
 net use Z: \\127.0.0.1@8099\DavWWWRoot /user:me Test1234! /persistent:no
 dir Z:\
-```
-
-预期：`Z:` 能列出 `/a.txt`、`/中文`。
-
-在资源管理器里做这几件事，全部应成功：
-
-1. 复制一个 200 MB 文件进 `Z:\`，进度条走完
-2. 直接双击打开一个 txt（用记事本）改内容并保存
-3. 新建文件夹、改名、把文件夹拖进另一个文件夹
-4. **删除一个非空文件夹**（右键 → 删除）
-5. 从 `Z:` 复制文件回 `E:\`，内容一致
-
-已知限制：资源管理器走 HTTP 的 WebDAV 偶尔会提示“无法访问”，换 HTTPS 或先用 `net use` 挂载即可；这不是本盘的错。
-
-用完断开：
-
-```powershell
 net use Z: /delete
 ```
 
-## 4. 断点续传与 Range
+预期：`Z:` 能列出卷里的文件。资源管理器走 HTTP WebDAV 偶尔提示"无法访问"，重试或用 `net use` 即可。
 
-用 curl（Windows 10+ 自带）：
+## 10. 强杀 / 掉电
 
-```powershell
-curl.exe -u me:Test1234! -H "Range: bytes=0-99" http://127.0.0.1:8099/a.txt -o part.bin -w "%{http_code}`n"
-```
-
-预期：`206`，`part.bin` 100 字节。
-
-## 5. 大文件（4 GiB，实测耗时）
-
-```powershell
-fsutil file createnew .\big4g.bin 4294967296
-# 稀疏文件（只有 1 个 4 KiB 块有数据）：
-fsutil sparse setflag .\big4g.bin
-.\mxfs-windows-amd64.exe put .\t1.mxfs .\big4g.bin /big4g.bin
-.\mxfs-windows-amd64.exe get .\t1.mxfs /big4g.bin .\back.bin
-```
-
-预期：`get` 打印“空洞 … 未占空间”，`back.bin` 逻辑 4 GiB、实际占用很小。
-
-## 6. 强杀 / 掉电
-
-拷贝文件到 `Z:\` 进行到一半时，直接结束服务进程：
+界面正在传大文件时，直接结束进程：
 
 ```powershell
 Get-Process mxfs-windows-amd64 | Stop-Process -Force
 ```
 
-重新打开卷并 `fsck`：
+重新打开：
 
 ```powershell
-.\mxfs-windows-amd64.exe fsck .\t1.mxfs
-.\mxfs-windows-amd64.exe ls .\t1.mxfs /
+.\mxfs-windows-amd64.exe fsck .\studio.mxfs
+.\mxfs-windows-amd64.exe ls .\studio.mxfs /many
 ```
 
-预期：能打开、`fsck` 报健康；被中断的文件要么是旧内容要么是新内容，不出现半截乱码。
-
-## 7. 只读卷与口令
-
-```powershell
-.\mxfs-windows-amd64.exe mkfs .\enc.mxfs --size 64M --pass Test1234!
-.\mxfs-windows-amd64.exe put .\enc.mxfs .\a.txt /a.txt --pass Test1234!
-.\mxfs-windows-amd64.exe ls .\enc.mxfs / --pass wrong
-```
-
-预期：错口令明确报“口令错误”，不是 panic 或乱码。
-
-## 8. 导出成普通目录（给 Windows 用）
-
-```powershell
-.\mxfs-windows-amd64.exe export .\t1.mxfs .\out --portable --times
-dir .\out
-```
-
-预期：`a:b.txt` 变 `a%3Ab.txt`、`CON` 变 `_CON`、结尾点/空格变 `%2E`/`%20`，并在最后告诉你改了几个。
+预期：能打开、`fsck` 报健康；被中断的文件要么不存在、要么完整，不出现半截乱码。
 
 ---
 
@@ -134,13 +184,19 @@ dir .\out
 
 | 步骤 | 结果 | 备注（耗时/报错原文） |
 |---|---|---|
-| 1 基本读写 | | |
-| 2 中文/emoji | | |
-| 3 映射驱动器 + 删非空目录 | | |
-| 4 Range 206 | | |
-| 5 4 GiB 大文件 | | |
-| 6 强杀后 fsck | | |
-| 7 错口令 | | |
-| 8 导出改名 | | |
+| 1 双击就开 | | |
+| 2 2 万文件不卡 | | |
+| 3 多选批量 | | |
+| 4 整卷搜索 | | |
+| 5 20 MiB 上传 + 续传 | | |
+| 6 APFS 浏览/导入 | | |
+| 7 窄窗口 | | |
+| 8 命令行读写 | | |
+| 9 WebDAV（可选） | | |
+| 10 强杀后 fsck | | |
 
-任何一步不符合预期，把该步的命令和完整报错贴回来，我据此定位——不用自己判断是不是 bug。
+## 已知边界（省得当成 bug）
+
+- **APFS 只读**，且**读不了 FileVault 加密卷**（本版本不带解锁模块）。
+- `packaging\MergeXFS Studio.cmd` 与 `创建桌面图标.ps1` 首次运行可能撞 PowerShell 执行策略，用 `powershell -ExecutionPolicy Bypass -File .\创建桌面图标.ps1` 即可。
+- 默认卷 256 MiB 只是试用手感；要更大就 `ui .\x.mxfs --create --size 8G`。

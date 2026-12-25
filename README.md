@@ -3,13 +3,14 @@
 [![ci](https://github.com/Lxy-code-c/MergeXFS/actions/workflows/ci.yml/badge.svg)](https://github.com/Lxy-code-c/MergeXFS/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/Lxy-code-c/MergeXFS?label=release)](https://github.com/Lxy-code-c/MergeXFS/releases)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
-[![go](https://img.shields.io/badge/go-1.23-00ADD8)](go.mod)
+[![go](https://img.shields.io/badge/go-1.27.1-00ADD8)](go.mod)
 [![platform](https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey)](#2-能力矩阵)
 
 **一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容 + 事务日志，Linux / macOS / Windows 同一套格式、同一套实现。**
 
-- 代码量：约 11.2k 行 Go（核心 3 个包 6.8k + 命令行/WebDAV/FUSE/图形界面适配层 4.4k）+ 726 行内嵌前端，107 个测试用例 + 12 步端到端演练 + 88 项行为审计 + 随机压测 + kill -9 断电演练，零第三方依赖（FUSE 适配层除外）
-- **自带图形界面**：`mxfs ui disk.mxfs` 直接在浏览器里开一个文件管理器（拖拽上传、预览、快照、体检、扩容都在里面），界面用 `go:embed` 打进二进制，不联网、不装 Electron、不引 CDN，拷到 U 盘就能用
+- 代码量：约 13.9k 行 Go（核心 3 个包 6.8k + APFS 只读层 2.7k + 命令行/WebDAV/FUSE/图形界面适配层 4.4k）+ 约 1.1k 行内嵌前端，116 个测试用例 + 12 步端到端演练 + 95 项行为审计 + 随机压测 + kill -9 断电演练；除 FUSE 适配层与 APFS 解析（第三方 B 树结构体 + 纯 Go 的 LZFSE 解码）外没有外部依赖
+- **能读 Mac 的 APFS 盘**：`mxfs apfs info|ls|cat|extract|import|snaps <dmg|img|设备>`，纯 Go、只读、不写回源盘；Studio 里也有一个「外接磁盘」面板，点一下就浏览、单个文件一键导入（见 [docs/APFS.md](docs/APFS.md)）
+- **自带图形界面**：`mxfs ui` 直接在浏览器里开一个文件管理器（虚拟滚动列表、多选批量、整卷搜索、大文件断点续传、预览、快照、体检、扩容、APFS 面板都在里面），界面用 `go:embed` 打进二进制，不联网、不装 Electron、不引 CDN，拷到 U 盘就能用；**Windows 上双击 exe 就开**（不给镜像会自动用 `~/MergeXFS/studio.mxfs`）
 - 实测：顺序写 21–51 MiB/s、顺序读 285–773 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
 - 大文件不吃内存：读写在 CLI 侧是流式的，190 MiB 文件导入时峰值内存 33 MB
 - 崩溃一致性：数据块 → **事务日志** → 超级块，掉电卡在中间也能在下次打开时按日志补齐；用"按写操作前缀重放"对每个掉电点验证，外加 `kill -9` 真实断电演练
@@ -268,6 +269,7 @@ make audit                    # 全量行为审计：82 项异常路径 + 坏镜
 | POSIX 语义不完整 | 无 `O_APPEND` 原子性、无文件锁、无 `renameat2` 全部标志 | FUSE 层按需补齐 |
 | 空间延迟回收 | 删除后要 `gc`（或下次打开）才释放 | 长时间挂载时可加后台 GC |
 | 每次提交多一次落盘 | 事务日志让每次提交多写一块 + 一次 fsync（实测仍在噪声内），换来掉电可补齐 | 批量提交时可合并日志写 |
+| APFS 只读，且读不了 FileVault 加密卷 | 能浏览/导出/导入 Mac 的盘，但改不了，加密卷要口令（本版本未并解锁器） | 下一轮并 AES-XTS + keybag 解锁 |
 
 ---
 
@@ -279,10 +281,14 @@ MergeXFS/
 ├── internal/disk/      块设备层：密封、CRC32C、AES-GCM、PBKDF2、内存设备
 ├── internal/btree/     CoW B+ 树：定长键、虚拟块号、提交与合并
 ├── internal/fs/        文件系统：超级块、inode、目录、extent、压缩、去重、快照、GC、fsck
+├── internal/apfs/      APFS 只读解析（容器/卷/目录/文件/快照，来自 apfslens，MIT）
+├── third_party/lzfse/  纯 Go 的 LZFSE/LZVN 解码器（APFS 压缩文件用，免 cgo）
 ├── cmd/mxfs/ui.go      图形界面后端（HTTP + REST，go:embed 内嵌前端）
 ├── cmd/mxfs/ui_assets/ 图形界面前端（单文件 HTML/CSS/JS，无外部依赖）
 ├── docs/CLI.md         命令行参考（含每种子命令与常见错误）
 ├── docs/UI.md          图形界面说明（参数、界面能力、HTTP 接口与状态码）
+├── docs/APFS.md        读 Mac 的 APFS 盘（能力、只读保证、边界）
+├── packaging/          Windows 双击启动器（.cmd / 桌面快捷方式脚本）
 ├── docs/DESIGN.md      设计推演与取舍
 ├── docs/FORMAT.md      磁盘格式规范 v1
 ├── tests/e2e.sh        命令行端到端演练
@@ -319,6 +325,6 @@ What it gives you: copy-on-write B+ tree (single root pointer, atomic commit, no
 
 Cross-system access has three paths: the CLI itself, `mxfs export` (projects the volume into a plain directory tree, works on Windows without WinFsp), and an optional FUSE mount on Linux/macOS.
 
-Build: `make build` (Go 1.23, no third-party deps except the optional FUSE adapter). Test: `make test`, `make e2e`. Format spec: `docs/FORMAT.md`. Design rationale: `docs/DESIGN.md`. CLI reference: `docs/CLI.md`. GUI: `docs/UI.md`.
+Build: `make build` (Go 1.27.1; the APFS reader pulls `blacktop/go-apfs` + a pure-Go LZFSE decoder, everything else is stdlib). Test: `make test`, `make e2e`. Format spec: `docs/FORMAT.md`. Design rationale: `docs/DESIGN.md`. CLI reference: `docs/CLI.md`. GUI: `docs/UI.md`. APFS reader: `docs/APFS.md`.
 
-Known limits, stated plainly: the FUSE layer is compile-verified only on the build machine (no `/dev/fuse` there), record size is fixed at 4048 B, and there is a single writer per volume (concurrent processes queue on a file lock rather than writing in parallel).
+Known limits, stated plainly: the FUSE layer is compile-verified only on the build machine (no `/dev/fuse` there), record size is fixed at 4048 B, and there is a single writer per volume (concurrent processes queue on a file lock rather than writing in parallel). The APFS reader is **read-only** and does not handle FileVault-encrypted volumes yet.

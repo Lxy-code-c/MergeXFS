@@ -47,7 +47,8 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs fsck <镜像> [--repair]
   mxfs gc   <镜像>
   mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
-  mxfs ui   <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--no-open]   # 图形界面
+  mxfs ui   <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--no-open]   # 图形界面（不给镜像就用 ~/MergeXFS/studio.mxfs）
+  mxfs apfs info|vols|ls|cat|extract|import|snaps <dmg|img|设备> …              # 读 Mac 的 APFS 盘（只读）
   mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]
   mxfs grow <镜像> <新大小>
   mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]
@@ -58,6 +59,8 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
                                           # 不用 root/FUSE，Windows/macOS 直接挂 WebDAV
   mxfs version                            # 打印版本
 
+不给子命令直接运行会打开图形界面（双击 mxfs.exe 即可），默认卷在 ~/MergeXFS/studio.mxfs。
+
 口令也可用环境变量 MXFS_PASS 提供。
 `
 
@@ -66,6 +69,16 @@ var version = "dev"
 
 func main() {
 	if len(os.Args) < 2 {
+		// 双击 mxfs.exe（或直接敲 mxfs）时：如果人在终端前面，就直接开 Studio；
+		// 没人交互（脚本、管道、CI）就老老实实打印帮助，别挂在那儿等。
+		if interactive() {
+			fmt.Println("MergeXFS Studio 启动中……（帮助请看 mxfs help）")
+			if err := cmdUI(nil); err != nil {
+				fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		}
 		fmt.Print(usage)
 		os.Exit(2)
 	}
@@ -133,6 +146,8 @@ func main() {
 		err = cmdRekey(args)
 	case "ui":
 		err = cmdUI(args)
+	case "apfs":
+		err = cmdAPFS(args)
 	case "export":
 		err = withFS(args, cmdExport)
 	case "import":
@@ -152,6 +167,15 @@ func main() {
 		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// interactive 判断当前是不是连着终端（双击 exe 时为真，被管道/重定向时为假）。
+func interactive() bool {
+	st, err := os.Stdin.Stat()
+	if err != nil || st == nil {
+		return false
+	}
+	return st.Mode()&os.ModeCharDevice != 0
 }
 
 // normSizeUnit 统一大小写与单位：MiB/MiB/mib 都收，KB/K/MB/M/GB/G/TB/T 都收。

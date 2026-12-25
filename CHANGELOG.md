@@ -1,5 +1,81 @@
 # 版本记录
 
+## v0.1.22 — 大目录不卡、上传能续、批量能选，并把 Mac 的 APFS 盘读进来
+
+这一轮按用户"都要"的清单做齐四件事：**大目录虚拟滚动、上传断点续传、多选批量操作、卷内搜索**，
+外加把用户自己的 APFS 工具 `apfslens` 合并进 MergeXFS（新包 `internal/apfs` + 新命令 `mxfs apfs` + Studio 里的「外接磁盘」面板），
+最后补上 Windows **双击即开**。
+
+### Studio：列表重写成虚拟滚动
+
+3 万个文件的目录，DOM 里只留视口上下各 6 行（实测 22~28 个节点），滚到第 2 万行是 `transform: translateY()` 平移，不是重建表格。
+
+- 行高固定 44px，列宽走 CSS 变量：≤1180px 隐藏权限列、≤820px 隐藏时间列、≤560px 只剩名称+大小。
+- 表头与行不再错列：滚动容器 `scrollbar-gutter: stable`，表头按实测滚动条宽度补内边距（`--sbw`），改窗口时重算。
+- 手机宽度原来「上传文件夹 / 新建文件夹 / 上一级」被 CSS 藏掉后没入口，现在补进了 `⋯` 面板。
+
+### Studio：多选与批量
+
+- 表头全选、`Shift` 连选、`已选 N 项` 批量条：**打包下载**（服务端流式 zip，目录自动递归、保留空目录、上限 500 条）、**移动到**、**删除**、取消。
+- 底栏实时显示当前目录项数与合计大小。
+
+### Studio：整卷搜索
+
+- 输入框过滤当前目录；按 `Enter` 走 `/api/search` 搜整卷（最多 300 命中、24 层深、最多扫 2 万目录、关键词 ≤128 字），
+  结果行带所在目录，点一下跳到那个目录并选中；顶部横幅显示"搜索：xxx（N 项）"，可一键退出回目录视图。
+
+### Studio：上传断点续传
+
+- ≤4 MiB 走一次性 POST；更大走分片：先问 `/api/upload/status` 拿"已经收了多少字节"，再只补剩下的 4 MiB 分片，最后 `finish` 校验并落盘。
+- 分片失败自动重试 3 次，重试前重新问一次 status 对齐进度；关掉浏览器再传同一个文件会从断点接着传。
+- 临时文件是 `mxfs-up-<hash>.part`，启动时清掉 24 小时前的残留（`sweepStaleParts`）。
+
+### 新增 `mxfs apfs`：读 Mac 的 APFS 盘（只读）
+
+```bash
+mxfs apfs info    disk.dmg                 # 这块盘里有几个卷
+mxfs apfs ls      disk.dmg / -l            # 列目录（-l 带大小与时间）
+mxfs apfs cat     disk.dmg /README.md      # 打印文件
+mxfs apfs extract disk.dmg /Users/me --to ./导出
+mxfs apfs import  disk.dmg /Users/me my.mxfs /frommac   # 整棵搬进 MergeXFS 卷
+mxfs apfs snaps   disk.dmg                 # 快照列表
+```
+
+- **能读**：裸 APFS 分区镜像、带 GPT/APM 的整盘镜像、**压缩 `.dmg`（UDIF）**、Linux 上的整盘块设备。
+- **只读**：所有写路径都没有实现，源盘一个字节都不会变（`apfs.Docs` 与文档里都写死了）。
+- **时间是对的**：APFS 用 2001-01-01 纪元，补了 `978307200` 秒偏移，并对"原值本来就是 unix ns"的盘做双向启发，不会再显示 1970 或 2057。
+- **不引 cgo**：`go-apfs` 默认依赖 cgo 的 LZFSE，这里换成纯 Go 的 LZFSE/LZVN 解码器（`third_party/lzfse/`，两个子模块 + 主模块 `replace`），六平台交叉编译一把过。
+- **读不了 FileVault 加密卷**：解锁器依赖更高版本的 Go 与额外库，这一版没并，`ErrEncrypted` 给人话错误，不做假功能。
+
+### Windows 双击即开
+
+- 不带参数运行 `mxfs.exe`：检测到是终端（字符设备）就直接起 Studio，用 `~/MergeXFS/studio.mxfs`（不存在则新建 256 MiB）；
+  管道/CI 里仍打印帮助并退出 2，不会挂住。
+- 附 `packaging/MergeXFS Studio.cmd`（自动找 exe）与 `packaging/创建桌面图标.ps1`（建桌面快捷方式）。
+
+### 这一轮抓到并修掉的 8 个真问题
+
+1. **分片临时文件串卷**（最严重）：`.part` 只按"目录+文件名"哈希，两个不同卷上传同名文件会共用同一个临时文件，续传时把别人的字节当自己的 → 改成按 `(卷路径, 目录, 文件名)` 三元哈希。
+2. **错位分片返回 200 而不是 409**：handler 先写 body 再 `WriteHeader`，状态码发不出去 → 新增 `writeJSONStatus`，先发码再写体。
+3. **目标目录不存在要等 `finish` 才报**：现在分片阶段先 `Stat` 目录，早失败 404。
+4. **`apfs ls <dmg> -l` 报"找不到 -l"**：标准库 `flag` 遇位置参数即停 → 手写解析，支持 `--x=v` 与 `--x v`，未知开关明确报错。
+5. **APFS 时间全落 1970**：只做量级折算、没补纪元偏移 → 加偏移 + 双向启发。
+6. **表头与行错列约 15px**：`.lhead` 不在滚动容器里、拿不到滚动条宽度 → `scrollbar-gutter` + 实测 `--sbw` 补齐。
+7. **手机宽度下上传/新建/上一级无处可点**：CSS 隐藏后没有替代入口 → 补进 `⋯` 面板。
+8. **底栏项数不随目录更新**：只在 `loadInfo` 时算 → 每次 `renderRows()` 同步刷新。
+
+### 验证
+
+- 单元测试 **116** 条（新增 `ui` 4 条：整卷搜索 / 分片续传 / 打包 zip / APFS 浏览导入；`apfs` 5 条：dmg 打开与卷、列目录读文件、范围读、错误路径、路径清洗）。
+- 行为审计 **95** 项（`ui` 6→10，新增 `apfs` 组 3 项），`go test -race ./...` 全过，`tests/e2e.sh` 12 步全过，`tests/crash.sh` 10 轮全过。
+- 真实浏览器（headless Chromium）实测：注入 3 万条后 DOM 仅 22~28 行、滚到第 2 万行正常、多选合计大小正确、5 MiB 分片上传回读 sha256 一致、console 零报错。
+- 真实 APFS 样本（go-apfs 自带 `test.dmg`）：卷名 `TEST`、4096 块、根目录 `README.md` 2677 B，extract 与 import 两边 sha256 一致。
+- 六平台发行版构建通过（`VERSION=0.1.22 bash scripts/build-all.sh`），`dist/mxfs-linux-amd64 version` → `mxfs 0.1.22`。
+
+### 不兼容变更
+
+- `go.mod` 从 `go 1.23` 抬到 **`go 1.27.1`**（`go-apfs v1.0.33` 的 API 需要）。构建机需能下载该工具链（`GOTOOLCHAIN=go1.27.1` 自动下）。
+
 ## v0.1.21 — MergeXFS Studio：一个能点的图形界面（`mxfs ui`）
 
 这一轮不扫 bug，按用户要求"直接做一个真实的应用"：把 MergeXFS 从"一堆命令"变成**双击就能用的文件管理器**。
