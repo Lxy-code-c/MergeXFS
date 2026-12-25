@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"mergexfs/internal/btree"
 	"mergexfs/internal/disk"
@@ -39,6 +40,9 @@ type FS struct {
 	roReason string // 只读的原因（--ro 或卷带未知特性位）
 	// journalReplayed 表示这次打开靠事务日志补齐了一次未完成的提交
 	journalReplayed bool
+
+	// reclaiming 防重入：自动回收自己也会开事务，不能无限套。
+	reclaiming int32
 
 	// 统计
 	Reads, Writes, DedupHits, CompressedBytes, RawBytes uint64
@@ -388,6 +392,7 @@ type Txn struct {
 // Begin 开始写事务。镜像以只读方式打开时，事务照常开始，
 // 但任何写操作都会立刻返回 ErrReadOnly。
 func (fs *FS) Begin() *Txn {
+	fs.reclaimIfTight()
 	fs.mu.Lock()
 	fs.curAlloc = fs.curAlloc[:0]
 	tx := &Txn{fs: fs}
@@ -399,6 +404,35 @@ func (fs *FS) Begin() *Txn {
 		tx.deny = fmt.Errorf("%w: %s", ErrReadOnly, reason)
 	}
 	return tx
+}
+
+// reclaimIfTight 在空闲块快见底时先回收垃圾块，再开事务。
+//
+// 为什么要它：写时复制每次提交都会留下上一代的树节点，这些块在"下次打开"或手动
+// `mxfs gc` 之前都还挂在占用位图上。往里灌几千个小文件（每个文件要重写一遍
+// 根→内节点→叶子的路径）时，卷会以"每个文件几 KiB 垃圾"的速度虚胖，
+// 于是明明还剩 240 MiB 就先报"空间不足"——用户看到的是假话。
+//
+// 做法保守：只在剩余空闲 < 10% 时动手，回收走的是已有 GC 路径（标记当前根 + 快照 +
+// 定格读取器钉住的块），不做任何新语义。代价是低频的一次全树扫描，回收后空闲立刻回升，
+// 不会每个事务都触发。
+func (fs *FS) reclaimIfTight() {
+	if fs == nil || fs.ro || fs.dev == nil {
+		return
+	}
+	if !atomic.CompareAndSwapInt32(&fs.reclaiming, 0, 1) {
+		return
+	}
+	defer atomic.StoreInt32(&fs.reclaiming, 0)
+
+	fs.allocMu.Lock()
+	free, total := len(fs.free), fs.dev.NumBlocks()
+	fs.allocMu.Unlock()
+	if total == 0 || uint64(free)*10 >= total {
+		return
+	}
+	// 回收失败（只读卷、树读不出来等）就照原样继续，交给上层报"空间不足"。
+	_, _ = fs.GC()
 }
 
 // writable 是写操作的统一闸门。

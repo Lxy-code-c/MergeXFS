@@ -655,6 +655,21 @@ def _():
     mx("fsck", p)
 
 
+@case("misc", "小文件写满不假报空间不足：自动回收后 3000 个 1 字节文件也能进 64M 卷")
+def _():
+    p = img("tiny.mxfs", size="64M")
+    src = os.path.join(WORK, "tinysrc")
+    os.makedirs(src, exist_ok=True)
+    for i in range(3000):
+        with open(os.path.join(src, "t-%04d.txt" % i), "wb") as f:
+            f.write(b"x")
+    mx("import", p, src, "/t", timeout=600)
+    assert b"3000" in mx("ls", p, "/t").stdout or mx("ls", p, "/t").stdout.count(b"t-") == 3000
+    mx("fsck", p)
+    info = mx("info", p).stdout.decode()
+    assert "空间不足" not in info
+
+
 @case("misc", "version 打印版本号，bench 小容量也能跑完")
 def _():
     assert mx("version").stdout.decode().startswith("mxfs "), mx("version").stdout
