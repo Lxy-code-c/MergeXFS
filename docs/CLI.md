@@ -64,7 +64,16 @@ mxfs webdav disk.mxfs --addr 0.0.0.0:8080 --allow-anonymous  # 内网匿名共�
 - **rclone**：`rclone config` 选 `webdav`，url 填上面地址即可 `rclone sync`。
 - **手机**：Solid Explorer、Documents 等文件管理器选 WebDAV。
 
-诚实的边界：`LOCK` 是**最简实现**——会发令牌、让 Finder 走完"先锁再写"的流程，但不做多客户端互斥仲裁（后到的锁覆盖前一个）；`PROPPATCH` 一律回 `207 + 403`（不支持自定义属性，Finder 打标签不会因此挂掉）；认证是 HTTP 基本认证，跨网络请自己套 TLS 反向代理。
+锁的语义（v0.1.18 起是真的拦人，不再只是发令牌）：
+
+- `LOCK` 之后，任何没有正确令牌的 `PUT`/`DELETE`/`MOVE`/`PROPPATCH` 一律回 **423 Locked**；
+  锁一个目录按 `depth=infinity` 处理，整棵子树都受保护
+- 带令牌续期 `LOCK` 回**同一个令牌**（Office 续期时不会把自己锁在外面）
+- 令牌不匹配的 `UNLOCK` 回 **409**，别人解不掉你的锁
+- `LOCK` 一个还不存在的路径（lock-null）会建空文件并回 **201**
+- 锁在服务端 1 小时过期，客户端崩溃不 UNLOCK 也不会永久占着
+
+还需知道的边界：锁只在**本进程内**有效（重启即失效，不落盘）；`PROPPATCH` 一律回 `207 + 403`（不支持自定义属性，Finder 打标签不会因此挂掉）；认证是 HTTP 基本认证，跨网络请自己套 TLS 反向代理。
 
 ## 看
 
@@ -166,3 +175,7 @@ mxfs import other.mxfs /tmp/out /docs --xattrs --times
 ```
 
 `.mxfs-meta.json` 只记录"该目录里哪些文件带属性、权限和修改时间"，值为 base64；不含这个开关时什么都不写，默认行为与以前一致。这个文件本身永远不会被导入成用户文件。
+
+导入遇到重名时的口径（v0.1.18）：只有**字节完全一致**的名字才算"重跑"，照常覆盖/合并；
+折叠后同名（`Report.txt` 与 `report.txt`、NFD 与 NFC 两种 `café.txt`）属于两个不同文件，
+第二份自动改成 `report~2.txt` 并打印提示，重复导入会认领同一个 `~2` 名字，不会长成 `~3`、`~4`。

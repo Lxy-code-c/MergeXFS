@@ -128,3 +128,137 @@ func TestOpenAdoptsGrownDevice(t *testing.T) {
 		t.Fatalf("扩容后 fsck: %v %v", err, rep.Errors)
 	}
 }
+
+// 单副本数据块损坏：修完必须能读（坏的那一段读作零），且 fsck 干净退出。
+// 旧版本这里只报不修，坏块让整个文件永远打不开。
+func TestFsckRepairsCorruptDataBlock(t *testing.T) {
+	f, dev := mkfsMem(t, 512, FormatOptions{})
+	body := bytes.Repeat([]byte("A"), 5000) // 两个 chunk，坏第一个
+	if err := f.WriteFile("/bad", body); err != nil {
+		t.Fatal(err)
+	}
+	in, err := f.Stat("/bad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtx := f.BeginRead()
+	ei, ok, err := rtx.ExtentAt(in.Ino, 0)
+	rtx.Abort()
+	if err != nil || !ok {
+		t.Fatalf("取 extent 失败: %v", err)
+	}
+	dev.CorruptBlock(ei.Phys[0])
+
+	rep, err := f.Fsck(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.OK() {
+		t.Fatal("坏块必须被报出来")
+	}
+	rep, err = f.Fsck(true)
+	if err != nil {
+		t.Fatalf("修复失败: %v", err)
+	}
+	if !rep.OK() {
+		t.Fatalf("修完仍报错: %v", rep.Errors)
+	}
+	if rep.Repaired == 0 || len(rep.Notes) == 0 {
+		t.Fatalf("应记录修复项与代价说明: %+v", rep)
+	}
+	got, err := f.ReadAll("/bad")
+	if err != nil {
+		t.Fatalf("修完应能读: %v", err)
+	}
+	if len(got) != len(body) {
+		t.Fatalf("大小变了: %d != %d", len(got), len(body))
+	}
+	if !bytes.Equal(got[:ChunkSize], make([]byte, ChunkSize)) {
+		t.Fatal("坏掉的第 0 块应读作零")
+	}
+	if !bytes.Equal(got[ChunkSize:], body[ChunkSize:]) {
+		t.Fatal("后面的块不该受影响")
+	}
+	if rep2, err := f.Fsck(false); err != nil || !rep2.OK() {
+		t.Fatalf("修完再查应健康: %v %v", err, rep2.Errors)
+	}
+}
+
+// 双副本：一份坏、一份好，修完数据必须一模一样地还原。
+func TestFsckHealsBadReplica(t *testing.T) {
+	f, dev := mkfsMem(t, 512, FormatOptions{Replicas: 2})
+	body := bytes.Repeat([]byte("Z"), 3000)
+	if err := f.WriteFile("/r", body); err != nil {
+		t.Fatal(err)
+	}
+	in, err := f.Stat("/r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rtx := f.BeginRead()
+	ei, ok, err := rtx.ExtentAt(in.Ino, 0)
+	rtx.Abort()
+	if err != nil || !ok {
+		t.Fatalf("取 extent 失败: %v", err)
+	}
+	dev.CorruptBlock(ei.Phys[0])
+	rep, err := f.Fsck(true)
+	if err != nil {
+		t.Fatalf("修复失败: %v", err)
+	}
+	if !rep.OK() {
+		t.Fatalf("有副可救却报错: %v", rep.Errors)
+	}
+	got, err := f.ReadAll("/r")
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("副本自愈后内容应完好: %v", err)
+	}
+}
+
+// 目录项键哈希与名字不符：文件在盘上但按名字查不到，必须报出来并重挂回去。
+func TestFsckRepairsDirentHashMismatch(t *testing.T) {
+	f, _ := mkfsMem(t, 256, FormatOptions{})
+	if err := f.WriteFile("/here.txt", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	in, err := f.Stat("/here.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx := f.Begin()
+	if _, err := tx.fs.tree.Delete(f.direntKey(1, "here.txt")); err != nil {
+		t.Fatal(err)
+	}
+	// 故意挂到一个错哈希上（模拟元数据被改写）
+	wrong := btreeDirentKey(1, hashName("here.txt")+12345)
+	if err := tx.fs.tree.Put(wrong, encodeDirents([]DirEntry{{Name: "here.txt", Ino: in.Ino, Type: TypeFile}})); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Stat("/here.txt"); err == nil {
+		t.Fatal("挂错哈希之后按名字不该还能查到")
+	}
+	rep, err := f.Fsck(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hit := false
+	for _, e := range rep.Errors {
+		if strings.Contains(e, "哈希与名字不符") {
+			hit = true
+		}
+	}
+	if !hit {
+		t.Fatalf("没报出哈希错位: %v", rep.Errors)
+	}
+	rep, err = f.Fsck(true)
+	if err != nil || !rep.OK() {
+		t.Fatalf("修复失败: %v %v", err, rep.Errors)
+	}
+	got, err := f.ReadAll("/here.txt")
+	if err != nil || string(got) != "x" {
+		t.Fatalf("重挂后应能按名字读到: %v", err)
+	}
+}

@@ -1074,6 +1074,9 @@ func cmdFsck(f *fs.FS, args []string) error {
 	if rep.Repaired > 0 {
 		fmt.Printf("  已修复项: %d\n", rep.Repaired)
 	}
+	for _, n := range rep.Notes {
+		fmt.Printf("  注意: %s\n", n)
+	}
 	if rep.OK() {
 		fmt.Printf("  结果: 健康，未发现错误\n")
 		return nil
@@ -1441,6 +1444,10 @@ func cmdImport(f *fs.FS, args []string) error {
 	// 以前直接当普通文件读，一个 nlink=3 的文件会在卷里变成三份独立数据。
 	links := map[[2]uint64]string{}
 	linkedIn := 0
+	// 名字目录缓存：判断"是同一个名字"还是"折叠后同名"必须看原始名，
+	// 只有字节完全一致才算重复导入（覆盖），否则另起名字，绝不悄悄冲掉别人。
+	nameCache := map[string]map[string]bool{}
+	renamedIn := 0
 	cur := ""
 	err := filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -1464,6 +1471,13 @@ func cmdImport(f *fs.FS, args []string) error {
 			return nil
 		}
 		target := strings.TrimSuffix(dst, "/") + "/" + filepath.ToSlash(rel)
+		target, renamed, terr := importTarget(f, nameCache, target, info.IsDir())
+		if terr != nil {
+			return terr
+		}
+		if renamed {
+			renamedIn++
+		}
 		if info.IsDir() {
 			return f.MkdirAll(target, uint32(info.Mode().Perm()))
 		}
@@ -1565,6 +1579,9 @@ func cmdImport(f *fs.FS, args []string) error {
 	fmt.Printf("已导入 %d 个文件 (%s) 到 %s\n", count, humanBytes(bytesTotal), dst)
 	if linkedIn > 0 {
 		fmt.Printf("已按硬链接重建 %d 个（同一份数据只有一个副本，改了内容两处都变）\n", linkedIn)
+	}
+	if renamedIn > 0 {
+		fmt.Printf("已自动改名 %d 个（本卷名字折叠后与已有文件重名，改成 name~2 保住两份，没有覆盖）\n", renamedIn)
 	}
 	if restored > 0 || failed > 0 {
 		fmt.Printf("已贴回 %d 条扩展属性", restored)

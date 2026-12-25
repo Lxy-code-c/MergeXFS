@@ -10,6 +10,18 @@ import (
 )
 
 // FsckReport 是体检结果。
+// physRef 是"某个物理块被哪个 inode 的哪一段引用"。
+type physRef struct{ ino, chunk uint64 }
+
+// badBlk 是一条读不出来的数据块记录。
+type badBlk struct {
+	ino, chunk uint64
+	e          extent
+	replica    int
+	err        string
+	msg        string // 写进 Errors 的那句话；修好之后要从 Errors 里摘掉
+}
+
 type FsckReport struct {
 	Gen         uint64
 	Depth       int
@@ -22,7 +34,10 @@ type FsckReport struct {
 	Symlinks    int
 	Snapshots   int
 	Errors      []string
-	Repaired    int
+	// Notes 记录"修好了但有代价"的事项：块级损坏只能整段丢弃，
+	// 要把丢了哪一段说清楚，不能只报一句"已修复"。
+	Notes    []string
+	Repaired int
 }
 
 func (r *FsckReport) OK() bool { return len(r.Errors) == 0 }
@@ -52,13 +67,26 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 	refs := map[uint64]int{}
 	extentIno := map[uint64]int{}
 	type direntRec struct {
-		dir string
-		e   DirEntry
+		dir  string
+		hash uint64 // 目录项的键里写的哈希，正常应等于 hashName(名字)
+		e    DirEntry
 	}
 	var dirents []direntRec
+	// 键里的哈希与名字对不上的目录项：文件就在盘上，但按名字永远查不到
+	// （ls 看不见、打开报不存在，inode 又被当成"被引用"而不会被清）。
+	type badHashRec struct {
+		dir  uint64
+		hash uint64
+		e    DirEntry
+	}
+	var badHashes []badHashRec
 	// 注意：数据块是可以被多个 inode 共用的——cp 走写时复制、去重也共享同一块，
 	// 写的时候一律分配新块，所以"共用"本身不是错误（早期版本这里误报过，见 v0.1.17）。
 	var chunksByIno = map[uint64][]uint64{}
+	// 物理块 -> 引用它的 (inode, chunk)，用于"块坏了之后把所有指向它的映射一起清掉"
+	physOwners := map[uint64][]physRef{}
+	// 读不出来的块：单副本坏了 CDC/CRC 就是不可恢复，要么用副本覆盖，要么丢弃映射
+	var badBlks []badBlk
 
 	type staleExtent struct {
 		ino, chunk uint64
@@ -95,17 +123,22 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 			extentIno[k.Ino()]++
 			chunksByIno[k.Ino()] = append(chunksByIno[k.Ino()], k.Arg())
 			for i := 0; i < int(e.Nrep) && i < 2; i++ {
+				physOwners[e.Phys[i]] = append(physOwners[e.Phys[i]], physRef{ino: k.Ino(), chunk: k.Arg()})
+			}
+			for i := 0; i < int(e.Nrep) && i < 2; i++ {
 				rep.DataBlocks++
 				payload := make([]byte, 4048)
 				if err := fs.dev.ReadBlock(e.Phys[i], payload); err != nil {
+					msg := fmt.Sprintf("extent ino=%d chunk=%d 副本%d 读失败: %v", k.Ino(), k.Arg(), i, err)
+					badBlks = append(badBlks, badBlk{ino: k.Ino(), chunk: k.Arg(), e: *e, replica: i, err: err.Error(), msg: msg})
 					if repair && e.Nrep == 2 && i == 0 {
 						if _, herr := tx.readBlockWithHeal(e, 0); herr == nil {
 							rep.Repaired++
-							rep.Errors = append(rep.Errors, fmt.Sprintf("extent ino=%d chunk=%d 主副本损坏，已用副本修复", k.Ino(), k.Arg()))
+							rep.Notes = append(rep.Notes, fmt.Sprintf("extent ino=%d chunk=%d 主副本损坏，已用副本修复（数据无丢失）", k.Ino(), k.Arg()))
 							continue
 						}
 					}
-					rep.Errors = append(rep.Errors, fmt.Sprintf("extent ino=%d chunk=%d 副本%d 读失败: %v", k.Ino(), k.Arg(), i, err))
+					rep.Errors = append(rep.Errors, msg)
 				}
 			}
 		case 0x03: // dirent
@@ -115,8 +148,11 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 				return true
 			}
 			for _, e := range es {
-				dirents = append(dirents, direntRec{dir: fmt.Sprint(k.Ino()), e: e})
+				dirents = append(dirents, direntRec{dir: fmt.Sprint(k.Ino()), hash: k.Arg(), e: e})
 				refs[e.Ino]++
+				if want := fs.nameKey(e.Name); want != k.Arg() {
+					badHashes = append(badHashes, badHashRec{dir: k.Ino(), hash: k.Arg(), e: e})
+				}
 			}
 		case 0x05: // 外置扩展属性分块
 			rep.XattrChunks++
@@ -189,6 +225,64 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 		}
 	}
 
+	// 目录项哈希错位：把这些项从旧键里摘出来，按名字重新挂到正确的键上。
+	// 同一条键里可能还有正常的项（哈希碰撞），所以整条键删掉后逐个重挂。
+	if len(badHashes) > 0 {
+		fixedHash := map[[2]uint64]bool{}
+		byKey := map[[2]uint64][]DirEntry{}
+		for _, b := range badHashes {
+			k2 := [2]uint64{b.dir, b.hash}
+			if _, ok := byKey[k2]; !ok {
+				if v, ok2, gerr := fs.tree.Get(btreeDirentKey(b.dir, b.hash)); ok2 && gerr == nil {
+					if es, derr := decodeDirents(v); derr == nil {
+						byKey[k2] = es
+					}
+				}
+			}
+		}
+		for _, b := range badHashes {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("目录 %d 里的 %q 键哈希与名字不符（按名字查不到这个文件）", b.dir, b.e.Name))
+		}
+		if repair {
+			for k2, es := range byKey {
+				if _, err := tx.fs.tree.Delete(btreeDirentKey(k2[0], k2[1])); err != nil {
+					continue
+				}
+				okAll := true
+				for _, e := range es {
+					if err := tx.addDirent(k2[0], e); err != nil {
+						okAll = false
+					}
+				}
+				if okAll {
+					rep.Repaired += len(es)
+					rep.Notes = append(rep.Notes, fmt.Sprintf("目录 %d 的目录项已按名字重挂到正确的键上（%d 项）", k2[0], len(es)))
+					fixedHash[[2]uint64{k2[0], k2[1]}] = true
+				} else {
+					rep.Errors = append(rep.Errors, fmt.Sprintf("目录 %d 的目录项重挂失败，可能有重名冲突", k2[0]))
+				}
+			}
+			// 修好的不能再挂在 Errors 里（同样的道理：退出码必须能反映真实状态）
+			if len(fixedHash) > 0 {
+				kept := rep.Errors[:0]
+				for _, e := range rep.Errors {
+					drop := false
+					for _, b := range badHashes {
+						if fixedHash[[2]uint64{b.dir, b.hash}] &&
+							strings.Contains(e, fmt.Sprintf("目录 %d 里的 %q", b.dir, b.e.Name)) {
+							drop = true
+							break
+						}
+					}
+					if !drop {
+						kept = append(kept, e)
+					}
+				}
+				rep.Errors = kept
+			}
+		}
+	}
+
 	// extent 的块号必须在文件长度之内：超出 EOF 的块只会白占空间，
 	// 而且会让"读文件"和"df"对不上（多见于中断的截短/追加）。
 	for ino, chunks := range chunksByIno {
@@ -209,6 +303,84 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 			if _, err := tx.fs.tree.Delete(btreeExtentKey(st.ino, st.chunk)); err == nil {
 				rep.Repaired++
 			}
+		}
+	}
+
+	// 数据块损坏的修复：旧版本只报不修，坏块让整个文件永远读不出来。
+	// 现在的口径：
+	//   1) 有第二副本 → 用副本覆盖坏块（无数据丢失）；
+	//   2) 没有副本 → 把指向这个物理块的所有 extent 映射删掉，
+	//      这些区间变成空洞（读作零），文件其余部分照常可读。
+	//      加密卷的块绑了块号 nonce，拷来拷去解不开，只能走第 2 条。
+	if repair && len(badBlks) > 0 {
+		handled := map[[2]uint64]bool{} // 同一条 extent 的两个副本都坏时只处理一次
+		fixedMsgs := map[string]bool{}
+		for _, b := range badBlks {
+			key := [2]uint64{b.ino, b.chunk}
+			if handled[key] {
+				continue
+			}
+			handled[key] = true
+			// 第 1 条路：双副本里还有一份能读，就用它覆盖坏块，数据零丢失
+			if b.e.Nrep == 2 {
+				if _, herr := tx.readBlockWithHeal(&b.e, 0); herr == nil {
+					rep.Repaired++
+					rep.Notes = append(rep.Notes, fmt.Sprintf("extent ino=%d chunk=%d 有一份副本损坏，已用另一份覆盖修复（数据无丢失）", b.ino, b.chunk))
+					for _, bb := range badBlks {
+						if bb.ino == b.ino && bb.chunk == b.chunk {
+							fixedMsgs[bb.msg] = true
+						}
+					}
+					continue
+				}
+			}
+			// 第 2 条路：副本也没救（或本来单副本），把这条 extent 摘掉，
+			// 该 chunk 变成空洞读作零，文件其余部分不受影响。
+			// 去重/cp 共享同一物理块时会牵连别的文件，所以按"物理块 -> 引用"全摘。
+			var physList []uint64
+			for i := 0; i < int(b.e.Nrep) && i < 2; i++ {
+				physList = append(physList, b.e.Phys[i])
+			}
+			dropped, affected := 0, ""
+			seenRef := map[[2]uint64]bool{}
+			for _, phys := range physList {
+				for _, r := range physOwners[phys] {
+					rk := [2]uint64{r.ino, r.chunk}
+					if seenRef[rk] {
+						continue
+					}
+					seenRef[rk] = true
+					if _, err := tx.fs.tree.Delete(btreeExtentKey(r.ino, r.chunk)); err == nil {
+						dropped++
+						if affected == "" {
+							affected = describeRefs([]physRef{r}, 1)
+						}
+					}
+				}
+			}
+			if dropped == 0 {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("extent ino=%d chunk=%d 损坏且无法从元数据里摘除，未能修复（%s）", b.ino, b.chunk, b.err))
+				continue
+			}
+			rep.Repaired++
+			rep.Notes = append(rep.Notes, fmt.Sprintf("extent ino=%d chunk=%d 的 %d 份副本都无法恢复，已摘除 %d 处块映射（%s）；这些 %d 字节区间现在读作零，文件其余内容不受影响",
+				b.ino, b.chunk, len(physList), dropped, affected, ChunkSize))
+			for _, bb := range badBlks {
+				if bb.ino == b.ino && bb.chunk == b.chunk {
+					fixedMsgs[bb.msg] = true
+				}
+			}
+		}
+		// 修好的项不能继续挂在 Errors 里：否则 fsck 一边说"已修复"一边退非 0，
+		// 脚本里根本分不清是"修完了"还是"还有救不回来的"。
+		if len(fixedMsgs) > 0 {
+			kept := rep.Errors[:0]
+			for _, e := range rep.Errors {
+				if !fixedMsgs[e] {
+					kept = append(kept, e)
+				}
+			}
+			rep.Errors = kept
 		}
 	}
 
@@ -345,4 +517,20 @@ func parseU64(s string) uint64 {
 	var v uint64
 	fmt.Sscan(s, &v)
 	return v
+}
+
+// describeRefs 把引用清单压成一行可读文本（最多 head 条，其余写"等 N 处"）。
+func describeRefs(refs []physRef, head int) string {
+	var b strings.Builder
+	for i, r := range refs {
+		if i >= head {
+			fmt.Fprintf(&b, " 等 %d 处", len(refs))
+			break
+		}
+		if i > 0 {
+			b.WriteString("、")
+		}
+		fmt.Fprintf(&b, "ino=%d chunk=%d", r.ino, r.chunk)
+	}
+	return b.String()
 }

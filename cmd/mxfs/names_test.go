@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestPortableName(t *testing.T) {
@@ -76,5 +77,25 @@ func TestExportNameBlocksTraversal(t *testing.T) {
 		if !strings.HasPrefix(got, base+string(filepath.Separator)) {
 			t.Fatalf("名字 %q 导出成 %q，跑出了 %q", in, got, base)
 		}
+	}
+}
+
+// 长名 + 避让后缀不能超 255 字节，否则"改名"直接变成导出失败。
+func TestUniqueNameStaysWithinLimit(t *testing.T) {
+	long := strings.Repeat("a", 250) + ".txt"
+	taken := map[string]bool{strings.ToLower(long): true}
+	got := uniqueName(long, taken)
+	if len(got) > maxNameBytes {
+		t.Fatalf("改名后 %d 字节，超过上限: %q", len(got), got)
+	}
+	if !strings.HasSuffix(got, "~2.txt") {
+		t.Fatalf("后缀不对: %q", got)
+	}
+	// UTF-8 多字节也不能被截半个字符
+	cn := strings.Repeat("文", 83) + ".txt" // 249+4 字节
+	taken2 := map[string]bool{strings.ToLower(cn): true}
+	got2 := uniqueName(cn, taken2)
+	if !utf8.ValidString(got2) || len(got2) > maxNameBytes {
+		t.Fatalf("截断把字符切坏了: %q", got2)
 	}
 }

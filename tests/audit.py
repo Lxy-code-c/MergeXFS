@@ -940,9 +940,12 @@ def _():
         assert st == 204, st
         st, body, _ = srv.req("GET", "/moved.bin")
         assert len(body) == 256 * 400 and body[:4] == b"\x00\x01\x02\x03", "跨块文件读回来不对"
-        st, _, _ = srv.req("LOCK", "/moved.bin", body=b"<?xml version='1.0'?><D:lockinfo xmlns:D='DAV:'/>")
+        st, _, r = srv.req("LOCK", "/moved.bin", body=b"<?xml version='1.0'?><D:lockinfo xmlns:D='DAV:'/>")
         assert st == 200, f"LOCK 应当 200，实际 {st}"
-        st, _, _ = srv.req("UNLOCK", "/moved.bin")
+        # 解锁必须带令牌（不带就 409）：否则谁都能替别人解锁，锁等于没上
+        ltok = (r.getheader("Lock-Token") or "").strip("<>")
+        assert srv.req("UNLOCK", "/moved.bin")[0] == 409, "无令牌解锁应当被拒"
+        st, _, _ = srv.req("UNLOCK", "/moved.bin", headers={"Lock-Token": f"<{ltok}>"})
         assert st == 204, st
         st, _, _ = srv.req("PROPPATCH", "/moved.bin", body=b"<?xml version='1.0'?><D:propertyupdate xmlns:D='DAV:'/>")
         assert st == 207, f"PROPPATCH 应当 207（不支持也要有礼貌地拒绝），实际 {st}"
@@ -1267,6 +1270,123 @@ def _():
     mx("export", p, out, "--portable")
     names = os.listdir(out)
     assert any(n.startswith("%FF%FE") for n in names), f"导出后名字不对: {names}"
+
+
+@case("dav", "锁要真拦人：无令牌写 423、带令牌放行、错令牌不许解锁")
+def _():
+    p = img("dav-lock2.mxfs", size="32M")
+    srv = dav(p)
+    try:
+        st, _, _ = srv.req("PUT", "/doc.txt", body=b"v1")
+        assert st in (201, 204), st
+        st, _, r = srv.req("LOCK", "/doc.txt")
+        assert st == 200, st
+        tok = (r.getheader("Lock-Token") or "").strip("<>")
+        assert tok.startswith("opaquelocktoken:"), tok
+        st, _, _ = srv.req("PUT", "/doc.txt", body=b"evil")
+        assert st == 423, f"没锁令牌竟然写进去了: {st}"
+        st, _, _ = srv.req("DELETE", "/doc.txt")
+        assert st == 423, f"没锁令牌竟然删掉了: {st}"
+        st, _, _ = srv.req("PUT", "/doc.txt", body=b"good", headers={"If": f"(<{tok}>)"})
+        assert st in (201, 204), st
+        st, body, _ = srv.req("GET", "/doc.txt")
+        assert body == b"good", body
+        st, _, _ = srv.req("UNLOCK", "/doc.txt", headers={"Lock-Token": "<opaquelocktoken:bogus>"})
+        assert st == 409, f"错令牌解锁应回 409，实际 {st}"
+        st, _, _ = srv.req("UNLOCK", "/doc.txt", headers={"Lock-Token": f"<{tok}>"})
+        assert st == 204, st
+        st, _, _ = srv.req("PUT", "/doc.txt", body=b"free")
+        assert st in (201, 204), f"解锁后应能写: {st}"
+        # 锁目录要盖住整棵子树（Finder/Explorer 就是这么用的）
+        st, _, _ = srv.req("MKCOL", "/dir")
+        assert st == 201, st
+        st, _, r = srv.req("LOCK", "/dir")
+        dt = (r.getheader("Lock-Token") or "").strip("<>")
+        st, _, _ = srv.req("PUT", "/dir/inner.txt", body=b"x")
+        assert st == 423, f"目录锁没盖住子文件: {st}"
+        st, _, _ = srv.req("PUT", "/dir/inner.txt", body=b"x", headers={"If": f"(<{dt}>)"})
+        assert st in (201, 204), st
+        # 锁一个还不存在的资源：按 RFC 4918 要建空文件并回 201
+        st, _, r = srv.req("LOCK", "/fresh.txt")
+        assert st == 201, f"lock-null 应回 201，实际 {st}"
+        st, _, _ = srv.req("PROPFIND", "/fresh.txt", headers={"Depth": "0"})
+        assert st == 207, f"lock-null 之后应该真有这个文件: {st}"
+    finally:
+        srv.close()
+    mx("fsck", p)
+
+
+@case("fsck", "数据块坏掉：repair 后文件能读、坏段读作零、卷健康")
+def _():
+    p = img("badblk.mxfs", size="32M")
+    body = bytes(range(256)) * 40  # 10240 字节，3 个 chunk
+    mx("put", p, wf("badblk.bin", body), "/b")
+    # 找到第 0 块的物理号，再把块内一个字节翻掉（模拟介质损坏）
+    ex = mx("extents", p, "/b").stdout.decode()
+    import re
+    m = re.search(r"chunk 0\s+物理块 (\d+)", ex)
+    assert m, ex
+    phys = int(m.group(1))
+    m2 = re.search(r"存储=(\d+)", ex)
+    stored = int(m2.group(1)) if m2 else 4048
+    # 必须翻在"存储长度以内"，块尾那段是没写过的空区，改了不会触发校验失败
+    off = phys * 4096 + 48 + max(1, min(stored, 4048) - 2)
+    with open(p, "r+b") as f:
+        f.seek(off)
+        b = f.read(1)
+        f.seek(off)
+        f.write(bytes([b[0] ^ 0xFF]))
+    r = mx("cat", p, "/b", ok=False)
+    assert r.returncode != 0, "坏块居然还能读出来"
+    out = mx("fsck", p, "--repair").stdout.decode()
+    assert "注意" in out and "读作零" in out, f"修复没说明代价: {out}"
+    assert "健康" in out, out
+    got = mx("cat", p, "/b")  # 修完必须读得出来
+    data = got.stdout
+    assert len(data) == len(body), f"大小变了: {len(data)}"
+    assert data[:4048] == b"\x00" * 4048, "坏掉的第 0 块应读作零"
+    assert data[4048:] == body[4048:], "后面的块不该被连累"
+    mx("fsck", p)
+
+
+@case("snap", "硬链接 + 快照回滚：内容回旧版、链接数恢复、三处名字都在")
+def _():
+    p = img("hl-snap.mxfs", size="64M")
+    mx("put", p, wf("hv1.txt", b"v1"), "/a")
+    mx("link", p, "/a", "/b")
+    mx("mkdir", p, "/sub")
+    mx("link", p, "/a", "/sub/c")
+    mx("snap", p, "create", "s1")
+    mx("put", p, wf("hv2.txt", b"v2"), "/a")
+    for name in ("/a", "/b", "/sub/c"):
+        assert mx("cat", p, name).stdout == b"v2", name
+    mx("snap", p, "rollback", "1")
+    for name in ("/a", "/b", "/sub/c"):
+        assert mx("cat", p, name).stdout == b"v1", f"{name} 回滚后不是旧内容"
+    st = mx("stat", p, "/a").stdout.decode()
+    assert "3" in st, st  # 链接数 3
+    mx("fsck", p)
+
+
+@case("cross", "折叠卷导入大小写同名：两份都保住、重复导入不膨胀")
+def _():
+    p = img("cf-import.mxfs", "--casefold", size="32M")
+    src = os.path.join(WORK, "cf-import-src")
+    os.makedirs(src, exist_ok=True)
+    for name, data in (("Report.txt", b"A"), ("report.txt", b"a")):
+        with open(os.path.join(src, name), "wb") as f:
+            f.write(data)
+    out = mx("import", p, src, "/").stdout.decode()
+    assert "自动改名" in out, out
+    names = sorted(mx("ls", p, "/").stdout.decode().split())
+    assert "Report.txt" in names and "report~2.txt" in names, names
+    assert mx("cat", p, "/Report.txt").stdout == b"A"
+    assert mx("cat", p, "/report~2.txt").stdout == b"a"
+    # 再导一次：文件名不能一路 ~3、~4 地长
+    mx("import", p, src, "/")
+    names2 = sorted(mx("ls", p, "/").stdout.decode().split())
+    assert names2 == names, f"重复导入把文件造多了: {names2}"
+    mx("fsck", p)
 
 
 GROUPS = set(sys.argv[1:])

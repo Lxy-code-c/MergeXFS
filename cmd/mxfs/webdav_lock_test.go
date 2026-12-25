@@ -65,7 +65,9 @@ func TestUnlockFreesSlot(t *testing.T) {
 	s := &davServer{locks: map[string]davLock{}}
 	w, r, fp := newLockReq("/a")
 	s.lock(w, r, fp)
+	tok := w.Header().Get("Lock-Token") // 解锁必须带令牌，不带要 409
 	w2, r2 := httptest.NewRecorder(), httptest.NewRequest("UNLOCK", "/a", nil)
+	r2.Header.Set("Lock-Token", tok)
 	s.unlock(w2, r2, "/a")
 	if len(s.locks) != 0 {
 		t.Fatalf("UNLOCK 后锁表应为空，实际 %d", len(s.locks))
@@ -82,4 +84,69 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(b)
+}
+
+// 锁必须真的拦住写：这是"两个客户端同时改一个文档"唯一的保护。
+// 旧实现只记锁、不检查，PUT 一路直通，令牌等于摆设。
+func TestLockBlocksWritesWithoutToken(t *testing.T) {
+	s := &davServer{locks: map[string]davLock{
+		"/doc.txt": {token: "opaquelocktoken:abc", expires: time.Now().Add(time.Hour)},
+		"/dir":     {token: "opaquelocktoken:def", expires: time.Now().Add(time.Hour)},
+	}}
+	cases := []struct {
+		name  string
+		path  string
+		token string
+		want  int
+	}{
+		{"无令牌写被锁文件", "/doc.txt", "", http.StatusLocked},
+		{"错令牌写被锁文件", "/doc.txt", "opaquelocktoken:zzz", http.StatusLocked},
+		{"对令牌写被锁文件", "/doc.txt", "opaquelocktoken:abc", http.StatusOK},
+		{"锁目录盖住子文件", "/dir/a/b.txt", "", http.StatusLocked},
+		{"锁目录时正确令牌放行", "/dir/a/b.txt", "opaquelocktoken:def", http.StatusOK},
+		{"无关路径不受影响", "/other.txt", "", http.StatusOK},
+	}
+	for _, c := range cases {
+		req := httptest.NewRequest("PUT", c.path, nil)
+		if c.token != "" {
+			req.Header.Set("If", "(<"+c.token+">)")
+		}
+		w := httptest.NewRecorder()
+		if !s.guardLocked(w, req, c.path) {
+			if w.Code != c.want {
+				t.Fatalf("%s：回 %d，期望 %d", c.name, w.Code, c.want)
+			}
+			continue
+		}
+		if c.want != http.StatusOK {
+			t.Fatalf("%s：应当被拦下（期望 %d），却放行了", c.name, c.want)
+		}
+	}
+}
+
+// 令牌不对不许解锁，否则谁都能替别人解锁。
+func TestUnlockRequiresMatchingToken(t *testing.T) {
+	s := &davServer{locks: map[string]davLock{
+		"/f": {token: "opaquelocktoken:keep", expires: time.Now().Add(time.Hour)},
+	}}
+	req := httptest.NewRequest("UNLOCK", "/f", nil)
+	req.Header.Set("Lock-Token", "<opaquelocktoken:bogus>")
+	w := httptest.NewRecorder()
+	s.unlock(w, req, "/f")
+	if w.Code != http.StatusConflict {
+		t.Fatalf("错令牌解锁应回 409，实际 %d", w.Code)
+	}
+	if _, ok := s.locks["/f"]; !ok {
+		t.Fatal("错令牌不该把锁删掉")
+	}
+	req2 := httptest.NewRequest("UNLOCK", "/f", nil)
+	req2.Header.Set("Lock-Token", "<opaquelocktoken:keep>")
+	w2 := httptest.NewRecorder()
+	s.unlock(w2, req2, "/f")
+	if w2.Code != http.StatusNoContent {
+		t.Fatalf("对令牌解锁应回 204，实际 %d", w2.Code)
+	}
+	if _, ok := s.locks["/f"]; ok {
+		t.Fatal("解锁后锁应消失")
+	}
 }

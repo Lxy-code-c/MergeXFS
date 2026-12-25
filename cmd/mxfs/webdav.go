@@ -164,6 +164,59 @@ func (s *davServer) sweepLocks(now time.Time) {
 	}
 }
 
+// lockTokenOf 取请求里声明的锁令牌：RFC 4918 里客户端有两种写法——
+// If: (<opaquelocktoken:...>) 或 Lock-Token: <opaquelocktoken:...>。
+func lockTokenOf(r *http.Request) string {
+	for _, h := range []string{"Lock-Token", "If"} {
+		v := r.Header.Get(h)
+		if v == "" {
+			continue
+		}
+		if i := strings.Index(v, "opaquelocktoken:"); i >= 0 {
+			t := v[i:]
+			if j := strings.IndexAny(t, ">) \t"); j >= 0 {
+				t = t[:j]
+			}
+			return t
+		}
+	}
+	return ""
+}
+
+// heldLock 返回路径 p 上（含祖先目录）仍然有效的锁，没有则 nil。
+// 祖先目录的锁按 depth=infinity 处理——Finder 锁一个文件夹就是整个子树。
+func (s *davServer) heldLock(p string, now time.Time) *davLock {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sweepLocks(now)
+	for cur := p; ; {
+		if lk, ok := s.locks[cur]; ok {
+			c := lk
+			return &c
+		}
+		if cur == "/" {
+			return nil
+		}
+		cur = path.Dir(cur)
+	}
+}
+
+// guardLocked 是写操作的第一道门：资源被别人的锁占着就回 423。
+// 没有这道门，两个客户端同时打开同一个 Office 文档会互相覆盖，
+// 而且 LOCK 拿到的令牌毫无意义（客户端会以为"锁生效了"）。
+func (s *davServer) guardLocked(w http.ResponseWriter, r *http.Request, p string) bool {
+	lk := s.heldLock(p, time.Now())
+	if lk == nil {
+		return true
+	}
+	if lockTokenOf(r) == lk.token {
+		return true
+	}
+	w.Header().Set("Lock-Token", "<"+lk.token+">")
+	http.Error(w, "资源已被锁定（缺少正确的锁令牌）", http.StatusLocked)
+	return false
+}
+
 // ---- 路径与认证 ----
 
 func cleanPath(p string) (string, bool) {
@@ -219,7 +272,7 @@ func (s *davServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		s.put(w, r, p)
 	case http.MethodDelete:
-		s.del(w, p)
+		s.del(w, r, p)
 	case "MKCOL":
 		s.mkcol(w, r, p)
 	case "COPY", "MOVE":
@@ -497,6 +550,9 @@ func (s *davServer) put(w http.ResponseWriter, r *http.Request, p string) {
 		http.Error(w, "只读模式，不允许写入", http.StatusForbidden)
 		return
 	}
+	if !s.guardLocked(w, r, p) {
+		return
+	}
 	if p == "/" {
 		http.Error(w, "不能覆盖根目录", http.StatusConflict)
 		return
@@ -536,9 +592,12 @@ func (s *davServer) put(w http.ResponseWriter, r *http.Request, p string) {
 	}
 }
 
-func (s *davServer) del(w http.ResponseWriter, p string) {
+func (s *davServer) del(w http.ResponseWriter, r *http.Request, p string) {
 	if s.ro {
 		http.Error(w, "只读模式，不允许删除", http.StatusForbidden)
+		return
+	}
+	if !s.guardLocked(w, r, p) {
 		return
 	}
 	if p == "/" {
@@ -557,6 +616,9 @@ func (s *davServer) del(w http.ResponseWriter, p string) {
 func (s *davServer) mkcol(w http.ResponseWriter, r *http.Request, p string) {
 	if s.ro {
 		http.Error(w, "只读模式，不允许创建目录", http.StatusForbidden)
+		return
+	}
+	if !s.guardLocked(w, r, p) {
 		return
 	}
 	if err := s.vfs.Mkdir(p, 0o755); err != nil {
@@ -594,6 +656,9 @@ func (s *davServer) copyMove(w http.ResponseWriter, r *http.Request, p string) {
 	if strings.HasPrefix(dst+"/", sp+"/") {
 		// 把目录搬进/复制到自己的子孙里：Rename/Copy 做不成，也不是客户端的本意
 		http.Error(w, "目标在源目录内部，拒绝", http.StatusConflict)
+		return
+	}
+	if !s.guardLocked(w, r, p) || !s.guardLocked(w, r, dst) {
 		return
 	}
 	overwrite := strings.EqualFold(r.Header.Get("Overwrite"), "T")
@@ -634,17 +699,71 @@ func (s *davServer) copyMove(w http.ResponseWriter, r *http.Request, p string) {
 
 func (s *davServer) lock(w http.ResponseWriter, r *http.Request, p string) {
 	now := time.Now()
+	// 刷新已有锁：客户端续期时带 If: (<token>)，必须回同一个令牌，
+	// 否则续期反而让客户端手里的令牌失效（Office 会当场报"文件被锁定"）。
+	if tk := lockTokenOf(r); tk != "" {
+		s.mu.Lock()
+		s.sweepLocks(now)
+		for cur := p; ; {
+			if lk, ok := s.locks[cur]; ok && lk.token == tk {
+				s.locks[cur] = davLock{token: tk, expires: now.Add(lockTTL)}
+				s.mu.Unlock()
+				s.writeLockBody(w, tk, http.StatusOK)
+				return
+			}
+			if cur == "/" {
+				break
+			}
+			cur = path.Dir(cur)
+		}
+		s.mu.Unlock()
+	}
+	// 先判容量再动盘：锁表满了就直接 507，别先给人建出一个空文件来。
+	s.mu.Lock()
+	s.sweepLocks(now)
+	_, locked := s.locks[p]
+	full := !locked && len(s.locks) >= maxLocks
+	s.mu.Unlock()
+	if full {
+		// 507 是 RFC 4918 里"服务端存不下锁"的标准回法
+		http.Error(w, "锁表已满（清理后仍超过上限），稍后再试", http.StatusInsufficientStorage)
+		return
+	}
+	// LOCK 一个还不存在的资源（lock-null，RFC 4918 9.10.4）：先建空文件再上锁，
+	// 回 201。Finder 拖入新文件、Explorer 新建文档都会走这条路。
+	created := false
+	if s.vfs != nil {
+		if _, err := s.vfs.Stat(p); err != nil {
+			if s.ro {
+				http.Error(w, "只读模式，不允许创建", http.StatusForbidden)
+				return
+			}
+			if _, werr := s.vfs.WriteFrom(p, strings.NewReader("")); werr != nil {
+				s.fail(w, werr, "锁定前创建 "+p)
+				return
+			}
+			created = true
+		}
+	}
 	s.mu.Lock()
 	s.sweepLocks(now)
 	if _, exists := s.locks[p]; !exists && len(s.locks) >= maxLocks {
 		s.mu.Unlock()
-		// 507 是 RFC 4918 里"服务端存不下锁"的标准回法
 		http.Error(w, "锁表已满（清理后仍超过上限），稍后再试", http.StatusInsufficientStorage)
 		return
 	}
 	token := fmt.Sprintf("opaquelocktoken:%d-%d", now.UnixNano(), len(s.locks))
 	s.locks[p] = davLock{token: token, expires: now.Add(lockTTL)}
 	s.mu.Unlock()
+	if created {
+		s.writeLockBody(w, token, http.StatusCreated)
+	} else {
+		s.writeLockBody(w, token, http.StatusOK)
+	}
+}
+
+// writeLockBody 输出 lockdiscovery 正文；令牌每次都不一样，别在别处硬编码。
+func (s *davServer) writeLockBody(w http.ResponseWriter, token string, code int) {
 	w.Header().Set("Lock-Token", "<"+token+">")
 	body := xml.Header + `<D:prop xmlns:D="DAV:"><D:lockdiscovery><D:activelock>` +
 		`<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>` +
@@ -652,18 +771,31 @@ func (s *davServer) lock(w http.ResponseWriter, r *http.Request, p string) {
 		`<D:locktoken><D:href>` + token + `</D:href></D:locktoken>` +
 		`</D:activelock></D:lockdiscovery></D:prop>`
 	w.Header().Set("Content-Type", `application/xml; charset="utf-8"`)
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(code)
 	io.WriteString(w, body)
 }
 
 func (s *davServer) unlock(w http.ResponseWriter, r *http.Request, p string) {
+	tk := lockTokenOf(r)
 	s.mu.Lock()
+	s.sweepLocks(time.Now())
+	lk, ok := s.locks[p]
+	// 令牌不对就不许解：否则任何人 DELETE 一遍就能替别人解锁，
+	// 锁等于没上（旧实现就是这么写的）。RFC 4918 用 409 表示令牌不匹配。
+	if ok && (tk == "" || tk != lk.token) {
+		s.mu.Unlock()
+		http.Error(w, "锁令牌不匹配，拒绝解锁", http.StatusConflict)
+		return
+	}
 	delete(s.locks, p)
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *davServer) proppatch(w http.ResponseWriter, r *http.Request, p string) {
+	if !s.guardLocked(w, r, p) {
+		return
+	}
 	// 不支持自定义属性（Finder 打标签会走到这里）：按规范回 207 + 403，
 	// 客户端会当成"该属性不支持"继续干活，而不是把整个挂载判失败。
 	body := xml.Header + `<D:multistatus xmlns:D="DAV:"><D:response><D:href>` +
