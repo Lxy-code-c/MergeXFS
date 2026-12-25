@@ -4,7 +4,7 @@
 //
 //	[0:8]    逻辑块号（大端），用于发现错位写
 //	[8:12]   payload 的 CRC32C（未加密时有效，加密时置 0）
-//	[12:16]  保留（nonce 盐，始终 0）
+//	[12:16]  nonce 盐（每写一次换一次随机值，为 0 表示旧格式）
 //	[16:32]  GCM tag（未加密时置 0）
 //	[32:48]  保留
 //	[48:4096] payload（4048 字节），加密时为其密文
@@ -15,12 +15,14 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
+	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
 	"io"
+	randv2 "math/rand/v2"
 	"os"
 	"sync"
 )
@@ -44,6 +46,9 @@ type Sealer struct {
 	scratch  []byte
 	scratch2 []byte
 	mu       sync.Mutex
+	// rng 只用来出块盐。盐要不可预测（否则攻击者能选nonce），但不必真随机到
+	// 每次系统调用：ChaCha8 用 crypto/rand 播种后流式出数就够。
+	rng *randv2.ChaCha8
 }
 
 // NewSealer 构造密封器。key 必须为 32 字节或 nil。
@@ -62,11 +67,16 @@ func NewSealer(key []byte) (*Sealer, error) {
 	if err != nil {
 		return nil, err
 	}
+	var seed [32]byte
+	if _, err := io.ReadFull(crand.Reader, seed[:]); err != nil {
+		return nil, fmt.Errorf("初始化随机盐失败: %w", err)
+	}
 	return &Sealer{
 		Key:      append([]byte(nil), key...),
 		aead:     a,
 		scratch:  make([]byte, 0, PayloadSize+16),
 		scratch2: make([]byte, 0, PayloadSize+16),
+		rng:      randv2.NewChaCha8(seed),
 	}, nil
 }
 
@@ -86,11 +96,21 @@ func (s *Sealer) Seal(blkNo uint64, payload []byte, out []byte) error {
 		return nil
 	}
 	binary.BigEndian.PutUint32(out[8:12], 0)
-	var nonce [12]byte
-	binary.BigEndian.PutUint64(nonce[0:8], blkNo)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	ct := s.aead.Seal(s.scratch[:0], nonce[:], payload, out[0:8])
+	// nonce = 块号 || 每块新随机盐。
+	//
+	// 原先盐恒为 0，nonce 只由块号决定：同一个块被重写一次（超级块每提交一次
+	// 就是同一个块号，只是内容不同），GCM 就出现 nonce 复用——两条密文的
+	// keystream 相同，异或出来就是两份明文的异或，而 GHASH 的 H 一旦被求出，
+	// 整个卷的认证标签都能伪造。所以必须每写一次换一次盐。
+	// 盐是 4 字节，随机值可能抽到 0，而 0 表示"旧格式"，所以强行置最低位。
+	salt := uint32(s.rng.Uint64()) | 1
+	binary.BigEndian.PutUint32(out[12:16], salt)
+	var nonce [12]byte
+	binary.BigEndian.PutUint64(nonce[0:8], blkNo)
+	binary.BigEndian.PutUint32(nonce[8:12], salt)
+	ct := s.aead.Seal(s.scratch[:0], nonce[:], payload, out[0:12])
 	if len(ct) != PayloadSize+16 {
 		return fmt.Errorf("GCM 输出长度异常: %d", len(ct))
 	}
@@ -116,12 +136,18 @@ func (s *Sealer) Unseal(blkNo uint64, phys []byte, payload []byte) error {
 	}
 	var nonce [12]byte
 	binary.BigEndian.PutUint64(nonce[0:8], blkNo)
+	salt := binary.BigEndian.Uint32(phys[12:16])
+	binary.BigEndian.PutUint32(nonce[8:12], salt)
+	aad := phys[0:8]
+	if salt != 0 {
+		aad = phys[0:12]
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	buf := s.scratch2[:0]
 	buf = append(buf, phys[48:]...)
 	buf = append(buf, phys[16:32]...)
-	if _, err := s.aead.Open(payload[:0], nonce[:], buf, phys[0:8]); err != nil {
+	if _, err := s.aead.Open(payload[:0], nonce[:], buf, aad); err != nil {
 		return ErrCorrupt
 	}
 	return nil
@@ -185,12 +211,18 @@ func (d *Device) SetSealer(s *Sealer) {
 	d.mu.Unlock()
 }
 
+// 物理块缓冲池：每块读写各分配一次 4 KiB，大文件传输时就是几万个临时对象，
+// GC 压力全堆在这。池子里循环用，读写各取一个。
+var physPool = sync.Pool{New: func() any { return new([BlockSize]byte) }}
+
 // ReadBlock 读第 b 块到 payload。
 func (d *Device) ReadBlock(b uint64, payload []byte) error {
 	if b >= d.nblk {
 		return fmt.Errorf("读越界: 块 %d >= %d", b, d.nblk)
 	}
-	phys := make([]byte, BlockSize)
+	bp := physPool.Get().(*[BlockSize]byte)
+	phys := bp[:]
+	defer physPool.Put(bp)
 	d.mu.RLock()
 	_, err := d.f.ReadAt(phys, d.offset(b))
 	d.mu.RUnlock()
@@ -205,7 +237,9 @@ func (d *Device) WriteBlock(b uint64, payload []byte) error {
 	if b >= d.nblk {
 		return fmt.Errorf("写越界: 块 %d >= %d", b, d.nblk)
 	}
-	phys := make([]byte, BlockSize)
+	bp := physPool.Get().(*[BlockSize]byte)
+	phys := bp[:]
+	defer physPool.Put(bp)
 	if err := d.sealer.Seal(b, payload, phys); err != nil {
 		return err
 	}
@@ -361,7 +395,7 @@ var _ BlockIO = (*MemDevice)(nil)
 // DeriveKey 用 PBKDF2-HMAC-SHA256（自实现，标准库即可）从口令派生 256 位密钥。
 func DeriveKey(pass string, salt []byte, iter int) []byte {
 	if iter <= 0 {
-		iter = 120000
+		iter = 300000
 	}
 	var key [32]byte
 	pbkdf2SHA256([]byte(pass), salt, iter, key[:])
@@ -400,3 +434,19 @@ func hmacSHA256(key []byte) func(dst []byte, p ...[]byte) []byte {
 
 var _ = io.EOF
 var _ = bytes.Equal
+
+// SaltOf 只读出第 b 块块头里的 nonce 盐（不校验、不解密）。
+// 用来体检"这个加密卷里还有多少块是旧格式（盐恒为 0，存在 nonce 复用）"。
+func (d *Device) SaltOf(b uint64) (uint32, error) {
+	if b >= d.nblk {
+		return 0, fmt.Errorf("读越界: 块 %d >= %d", b, d.nblk)
+	}
+	var head [16]byte
+	d.mu.RLock()
+	_, err := d.f.ReadAt(head[:], d.offset(b))
+	d.mu.RUnlock()
+	if err != nil {
+		return 0, fmt.Errorf("读块 %d 头: %w", b, err)
+	}
+	return binary.BigEndian.Uint32(head[12:16]), nil
+}

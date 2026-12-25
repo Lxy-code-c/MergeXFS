@@ -47,9 +47,12 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs fsck <镜像> [--repair]
   mxfs gc   <镜像>
   mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
+  mxfs find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]   # 卷里按名字找
+  mxfs diff <镜像> <快照 id> [-q]        # 快照和现在比：新增/删除/修改
   mxfs ui   <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--no-open]   # 图形界面（不给镜像就用 ~/MergeXFS/studio.mxfs）
   mxfs apfs info|vols|ls|cat|extract|import|snaps <dmg|img|设备> …              # 读 Mac 的 APFS 盘（只读）
   mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]
+  mxfs harden <镜像>                     # 加密卷逐块换 nonce 盐（修老卷的 nonce 复用）
   mxfs grow <镜像> <新大小>
   mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]
   mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]
@@ -149,10 +152,16 @@ func main() {
 		err = withFS(args, cmdGc)
 	case "snap":
 		err = withFS(args, cmdSnap)
+	case "find":
+		err = withFS(args, cmdFind)
+	case "diff":
+		err = withFS(args, cmdDiff)
 	case "grow":
 		err = cmdGrow(args)
 	case "rekey":
 		err = cmdRekey(args)
+	case "harden":
+		err = withFS(args, cmdHarden)
 	case "ui":
 		err = cmdUI(args)
 	case "apfs":
@@ -442,6 +451,12 @@ func cmdInfo(f *fs.FS) error {
 	fmt.Printf("  特性      : 压缩=%v 去重=%v 副本=%v 加密=%v\n",
 		sup.Flags&fs.FlagCompress != 0, sup.Flags&fs.FlagDedup != 0,
 		sup.Flags&fs.FlagReplicas != 0, sup.Encrypted())
+	if sup.Encrypted() {
+		fmt.Printf("  加密      : AES-256-GCM，口令派生 PBKDF2-HMAC-SHA256 迭代 %d 次；块 nonce = 块号+每块随机盐\n", sup.KDFIter)
+		if sup.Version < 2 {
+			fmt.Printf("              注意: 这是老格式卷，块盐可能还是 0（nonce 复用风险），建议跑 mxfs harden\n")
+		}
+	}
 	if sup.Flags&fs.FlagCasefold != 0 {
 		fmt.Printf("  名字比较  : 不区分大小写 + NFD 规范分解（macOS/Windows 写法视为同一名字）\n")
 	} else {

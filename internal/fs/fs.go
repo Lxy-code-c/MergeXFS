@@ -892,5 +892,8 @@ func (fs *FS) Statfs() (total, used, free uint64) {
 	return total, used, total - used
 }
 
+// Encrypted 表示这个卷是否加密。
+func (fs *FS) Encrypted() bool { return fs.sup.Encrypted() }
+
 // Replayed 表示这次打开是否靠事务日志补齐过一次未完成的提交。
 func (fs *FS) Replayed() bool { return fs.journalReplayed }

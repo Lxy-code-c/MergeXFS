@@ -362,7 +362,7 @@ func Format(dev disk.BlockIO, opt FormatOptions) (*FS, error) {
 	var vkey []byte
 	if opt.Passphrase != "" {
 		rand.Read(sup.Salt[:])
-		sup.KDFIter = 120000
+		sup.KDFIter = 300000
 		sup.Flags |= FlagEncrypted | FlagKeySlot
 		sup.Version = 2
 		// 数据密钥单独随机生成，再用口令派生的 KEK 包住放进钥匙槽：

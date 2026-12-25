@@ -1905,11 +1905,168 @@ def _():
 
 
 
+# ---------------- sec：加密块与 nonce 复用 ----------------
+@case("sec", "加密卷：写完能读、错口令要报错、info 显示 KDF 迭代")
+def _():
+    p = img("sec1.mxfs", "--pass", "auditpass123")
+    mx("put", p, wf("sec1.txt", b"hello-sec"), "/f.txt", "--pass", "auditpass123")
+    r = mx("cat", p, "/f.txt", "--pass", "auditpass123", ok=True)
+    assert r.stdout == b"hello-sec", r.stdout
+    mx("cat", p, "/f.txt", "--pass", "wrongpass123", ok=False)
+    out = mx("info", p, "--pass", "auditpass123").stdout.decode()
+    assert "AES-256-GCM" in out and "PBKDF2" in out, out[:600]
+
+
+@case("sec", "块盐体检：新卷报 0 个旧格式块，明文卷明确拒绝")
+def _():
+    p = img("sec2.mxfs", "--pass", "auditpass123")
+    mx("put", p, wf("sec2.txt", b"abc"), "/f.txt", "--pass", "auditpass123")
+    r = mx("harden", p, "--check", "--pass", "auditpass123", ok=True)
+    out = r.stdout.decode()
+    assert "旧格式（盐为 0）0 个" in out, out[:400]
+    plain = img("sec2p.mxfs")
+    r = mx("harden", plain, "--check", ok=False)
+    assert "没有加密" in r.stderr.decode(), r.stderr.decode()
+
+
+@case("sec", "重封：内容不变、fsck 健康、再洗一遍幂等")
+def _():
+    p = img("sec3.mxfs", "--pass", "auditpass123")
+    mx("mkdir", p, "/d", "--pass", "auditpass123")
+    mx("put", p, wf("sec3.txt", b"reseal-me"), "/d/f.txt", "--pass", "auditpass123")
+    mx("harden", p, "--pass", "auditpass123", ok=True)
+    r = mx("cat", p, "/d/f.txt", "--pass", "auditpass123", ok=True)
+    assert r.stdout == b"reseal-me", r.stdout
+    out = mx("fsck", p, "--pass", "auditpass123").stdout.decode()
+    assert "健康" in out, out[:400]
+    mx("harden", p, "--pass", "auditpass123", ok=True)
+    r = mx("cat", p, "/d/f.txt", "--pass", "auditpass123", ok=True)
+    assert r.stdout == b"reseal-me", r.stdout
+
+
+# ---------------- find：卷内查找 ----------------
+@case("find", "包含匹配、通配、-i、-type、未命中")
+def _():
+    p = img("find1.mxfs")
+    mx("mkdir", p, "/a")
+    mx("mkdir", p, "/b/c", "-p")
+    mx("put", p, wf("p1.txt", b"1"), "/a/照片-001.txt")
+    mx("put", p, wf("p2.txt", b"2"), "/b/c/照片-002.txt")
+    mx("put", p, wf("d.docx", b"3"), "/b/报告.DOCX")
+
+    out = mx("find", p, "照片").stdout.decode()
+    assert out.count("照片-00") == 2, out
+
+    out = mx("find", p, "*.docx", "-i").stdout.decode()
+    assert "报告.DOCX" in out, out
+    out = mx("find", p, "*.docx").stdout.decode()
+    assert "没有找到" in out, out
+
+    out = mx("find", p, "c", "-type", "d").stdout.decode()
+    assert "/b/c" in out and "报告" not in out, out
+
+    out = mx("find", p, "不存在的东西").stdout.decode()
+    assert "没有找到" in out, out
+
+    # 上限：给 1 就必须只出 1 条并提示可能不全
+    r = mx("find", p, "*", "--max", "1")
+    out = r.stdout.decode()
+    assert "共 1 条" in out, out
+    assert "上限" in out, out
+
+    # 空关键词与 -type 乱写都要报错
+    mx("find", p, "", ok=False)
+    mx("find", p, "x", "-type", "z", ok=False)
+
+
+# ---------------- diff：快照对比 ----------------
+@case("diff", "新增/删除/修改三类都算对，-q 只给汇总，坏 id 要报错")
+def _():
+    p = img("diff1.mxfs")
+    mx("mkdir", p, "/a")
+    mx("put", p, wf("m1.txt", b"one"), "/a/f.txt")
+    mx("put", p, wf("m2.txt", b"keep"), "/a/keep.txt")
+    mx("snap", p, "create", "base")
+
+    # 加、删、改各一处
+    mx("put", p, wf("m3.txt", b"brand-new"), "/a/new.txt")
+    mx("rm", p, "/a/keep.txt")
+    mx("put", p, wf("m4.txt", b"one-changed-and-longer"), "/a/f.txt")
+
+    out = mx("diff", p, "1").stdout.decode()
+    assert "+ /a/new.txt" in out, out
+    assert "- /a/keep.txt" in out, out
+    assert "~ /a/f.txt" in out, out
+    assert "新增 1、删除 1、修改 1" in out, out
+
+    out = mx("diff", p, "1", "-q").stdout.decode()
+    assert "共 3 处差异" in out and "/a/new.txt" not in out, out
+
+    mx("diff", p, "99", ok=False)
+    mx("diff", p, "abc", ok=False)
+
+    # 什么都不改时应当"没有差异"
+    p2 = img("diff2.mxfs")
+    mx("put", p2, wf("z.txt", b"z"), "/z.txt")
+    mx("snap", p2, "create", "s")
+    out = mx("diff", p2, "1").stdout.decode()
+    assert "没有差异" in out, out
+
+
+@case("dav", "WebDAV：锁令牌不可预测（两次 LOCK 的令牌不同且是 128 位随机）")
+def _():
+    import re as _re
+    p = img("davtok.mxfs")
+    srv = dav(p)
+    try:
+        body = b'<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:locktype><D:write/></D:locktype>' \
+               b'<D:lockscope><D:exclusive/></D:lockscope><D:owner><D:href>audit</D:href></D:owner></D:lockinfo>'
+        toks = []
+        for name in ("t1.txt", "t2.txt"):
+            srv.req("PUT", "/" + name, b"x")
+            st, _, resp = srv.req("LOCK", "/" + name, body,
+                                  {"Content-Type": "application/xml", "Timeout": "Second-60"})
+            assert st in (200, 201), f"LOCK 失败 {st}"
+            tok = (resp.getheader("Lock-Token") or "").strip("<>")
+            assert tok.startswith("opaquelocktoken:"), f"令牌格式不对: {tok!r}"
+            toks.append(tok)
+        assert toks[0] != toks[1], "两次加锁的令牌相同"
+        for tok in toks:
+            body_hex = tok.split(":", 1)[1]
+            assert _re.fullmatch(r"[0-9a-f]{32}", body_hex), f"令牌不是 128 位随机串: {body_hex}"
+    finally:
+        srv.close()
+
+
+@case("ui", "图形界面：错口令会被罚站，连错够多次正确口令也要先拒")
+def _():
+    import base64
+    import time as _time
+    p = img("uiauth.mxfs")
+    srv = ui(p, "--user", "auditor", "--http-pass", "s3cretpass")
+    def ah(u, pw):
+        return {"Authorization": "Basic " + base64.b64encode(f"{u}:{pw}".encode()).decode()}
+    try:
+        st, _, _ = srv.req("GET", "/api/info", headers=ah("auditor", "s3cretpass"))
+        assert st == 200, f"正确口令被拒: {st}"
+        st, _, _ = srv.req("GET", "/api/info", headers=ah("auditor", "wrong"))
+        assert st == 401, f"错口令竟然放行: {st}"
+        for i in range(8):
+            srv.req("GET", "/api/info", headers=ah("auditor", "wrong-%d" % i))
+        t0 = _time.time()
+        st, _, _ = srv.req("GET", "/api/info", headers=ah("auditor", "s3cretpass"))
+        el = _time.time() - t0
+        assert st == 401, f"连错到阈值后还放行: {st}"
+        assert el > 0.7, f"没有罚站（只等了 {el:.2f}s）"
+    finally:
+        srv.close()
+
+
 GROUPS = set(sys.argv[1:])
 
 
 def main():
-    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "grow", "export", "ro", "pass", "lock", "misc", "journal", "junk", "cross", "ux", "dav", "ui", "apfs"]
+    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "find", "diff", "grow", "export", "ro", "pass", "sec", "lock", "misc", "journal", "junk", "cross", "ux", "dav", "ui", "apfs"]
     fails = 0
     for g in order:
         rows = [r for r in results if r[0] == g]

@@ -8,7 +8,7 @@
 
 **一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容 + 事务日志，Linux / macOS / Windows 同一套格式、同一套实现。**
 
-- 代码量：约 13.9k 行 Go（核心 3 个包 6.8k + APFS 只读层 2.7k + 命令行/WebDAV/FUSE/图形界面适配层 4.4k）+ 约 1.1k 行内嵌前端，117 个测试用例 + 12 步端到端演练 + 97 项行为审计 + 随机压测 + kill -9 断电演练；除 FUSE 适配层与 APFS 解析（第三方 B 树结构体 + 纯 Go 的 LZFSE 解码）外没有外部依赖
+- 代码量：约 13.9k 行 Go（核心 3 个包 6.8k + APFS 只读层 2.7k + 命令行/WebDAV/FUSE/图形界面适配层 4.4k）+ 约 1.1k 行内嵌前端，127 个测试用例 + 12 步端到端演练 + 104 项行为审计 + 随机压测 + kill -9 断电演练；除 FUSE 适配层与 APFS 解析（第三方 B 树结构体 + 纯 Go 的 LZFSE 解码）外没有外部依赖
 - **能读 Mac 的 APFS 盘**：`mxfs apfs info|ls|cat|extract|import|snaps <dmg|img|设备>`，纯 Go、只读、不写回源盘；Studio 里也有一个「外接磁盘」面板，点一下就浏览、单个文件一键导入（见 [docs/APFS.md](docs/APFS.md)）
 - **自带图形界面**：`mxfs ui` 直接在浏览器里开一个文件管理器（虚拟滚动列表、多选批量、整卷搜索、大文件断点续传、预览、快照、体检、扩容、APFS 面板都在里面），界面用 `go:embed` 打进二进制，不联网、不装 Electron、不引 CDN，拷到 U 盘就能用；**Windows 上双击 `MergeXFS-Studio.exe` 就开**——GUI 子系统、带图标、不弹黑窗（不给镜像会自动用 `~/MergeXFS/studio.mxfs`，界面里「⏻ 退出 Studio」安全关卷）
 - 实测：顺序写 21–51 MiB/s、顺序读 285–773 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
@@ -132,6 +132,14 @@ mxfs snap disk.mxfs rollback 1            # 秒级回滚，不受数据量影响
 mxfs snap disk.mxfs rm 1 && mxfs gc disk.mxfs
 ```
 
+### 找东西、比快照
+
+```bash
+mxfs find disk.mxfs 照片                  # 卷里按名字找（支持 * ? 通配、-i 忽略大小写）
+mxfs find disk.mxfs '*.DOCX' -i -type f
+mxfs diff disk.mxfs 1                     # 快照 #1 和现在比：+ 新增 / - 删除 / ~ 修改
+```
+
 ### 加密
 
 ```bash
@@ -140,6 +148,18 @@ export MXFS_PASS='口令'                   # 或者每条命令加 --pass
 mxfs put vault.mxfs secret.txt /secret.txt
 ```
 没有口令时 `mxfs` 直接拒绝（`文件系统已加密，需要口令`）；口令错误时报"根节点不可读"——因为连元数据都解不开，而不是先解开再看。
+
+### 加密卷体检（老卷建议跑一次）
+
+v0.1.24 及更早版本的加密卷，块头 nonce 盐恒为 0，同一个块重写会造成 GCM nonce 复用
+（可分析、可伪造标签）。新版本写入的块每块带新随机盐，老块要洗一遍：
+
+```bash
+mxfs harden vault.mxfs --pass '口令' --check   # 只体检：还有多少块是旧格式
+mxfs harden vault.mxfs --pass '口令'           # 逐块重封，内容不变、可中断、幂等
+```
+
+细节与威胁模型见 [docs/SECURITY.md](docs/SECURITY.md)。
 
 ### 跨系统取数据的四条路
 
@@ -294,7 +314,7 @@ MergeXFS/
 ├── tests/e2e.sh        命令行端到端演练
 ├── examples/tour.sh    五分钟体验脚本
 ├── CHANGELOG.md        版本记录
-├── SECURITY.md         安全模型与漏洞报告
+├── docs/SECURITY.md    威胁模型、加密块格式、nonce 复用与 harden
 └── scripts/build-all.sh 六平台交叉编译
 ```
 

@@ -12,9 +12,9 @@ package main
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -62,6 +62,10 @@ type uiServer struct {
 	// shutdown 由 cmdUI 注入：GUI 版本的 exe 没有控制台可关，
 	// 界面上必须能自己把服务停掉（否则只能去任务管理器里杀进程）。
 	shutdown func()
+
+	// 认证失败计数（按来源 IP），连错多次要罚站。
+	authMu   sync.Mutex
+	authFail map[string]*authFailState
 
 	// APFS 只读浏览：同一时刻只开一个容器，换盘时先关旧的。
 	apfsMu   sync.Mutex
@@ -308,7 +312,7 @@ func (s *uiServer) wrap(h http.Handler) http.Handler {
 			return
 		}
 		if s.user != "" {
-			if u, p, ok := r.BasicAuth(); !ok || u != s.user || p != s.pass {
+			if !s.authOK(r) {
 				w.Header().Set("WWW-Authenticate", `Basic realm="MergeXFS Studio"`)
 				http.Error(w, "需要认证", http.StatusUnauthorized)
 				return
@@ -335,6 +339,75 @@ func (s *uiServer) wrap(h http.Handler) http.Handler {
 		}
 		h.ServeHTTP(w, r)
 	})
+}
+
+type authFailState struct {
+	n    int
+	last time.Time
+}
+
+const (
+	authFailLimit  = 8                // 连错几次开始罚站
+	authFailWindow = 10 * time.Minute // 这么久没再错就清零
+	authFailLock   = 1500 * time.Millisecond
+)
+
+// authOK 校验 Basic 认证，并对连续失败做退避。
+//
+// 两件事：口令比较必须恒定时间（原来用 !=，会被逐位试探时间差）；
+// 连续输错的同一个来源要有惩罚性延迟，否则局域网里谁都能挂着字典猛试。
+func (s *uiServer) authOK(r *http.Request) bool {
+	ip := clientIP(r.RemoteAddr)
+	s.authMu.Lock()
+	st := s.authFail[ip]
+	if st != nil && time.Since(st.last) > authFailWindow {
+		delete(s.authFail, ip)
+		st = nil
+	}
+	if st != nil && st.n >= authFailLimit {
+		wait := authFailLock - time.Since(st.last)
+		if wait < 0 {
+			wait = 0
+		}
+		// 罚站时钟对准"本次罚站结束时刻"：下一次尝试要再等满一轮。
+		// 否则第一次罚完之后，后面每次算出来都是 0 等待，字典照样能刷。
+		st.last = time.Now().Add(wait)
+		s.authMu.Unlock()
+		if wait > 0 {
+			// 罚站：同一个来源连错这么多次，每次尝试都要等一等。
+			// 只影响这个请求的 goroutine，不影响别人。
+			time.Sleep(wait)
+		}
+		return false
+	}
+	s.authMu.Unlock()
+
+	u, p, ok := r.BasicAuth()
+	if ok && subtle.ConstantTimeCompare([]byte(u), []byte(s.user)) == 1 &&
+		subtle.ConstantTimeCompare([]byte(p), []byte(s.pass)) == 1 {
+		s.authMu.Lock()
+		delete(s.authFail, ip)
+		s.authMu.Unlock()
+		return true
+	}
+	s.authMu.Lock()
+	if s.authFail == nil {
+		s.authFail = map[string]*authFailState{}
+	}
+	if s.authFail[ip] == nil {
+		s.authFail[ip] = &authFailState{}
+	}
+	s.authFail[ip].n++
+	s.authFail[ip].last = time.Now()
+	s.authMu.Unlock()
+	return false
+}
+
+func clientIP(remoteAddr string) string {
+	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		return h
+	}
+	return remoteAddr
 }
 
 // sweepStaleParts 删掉 24 小时前没后续的分片临时文件，
@@ -1514,16 +1587,31 @@ func (s *uiServer) apiAPFSImport(w http.ResponseWriter, r *http.Request) {
 	}
 	dir := cleanUIPath(req.Dir)
 	name := path.Base(strings.ReplaceAll(req.Path, "\\", "/"))
-	if name == "" || name == "/" || name == "." {
+	if name == "" || name == "/" || name == "." || name == ".." {
 		fail(w, http.StatusBadRequest, errors.New("路径里取不到文件名"))
 		return
 	}
 	target := path.Join(dir, name)
 
-	// 边读边写：先读进内存（≤4 GiB 上限已挡），再一次性落卷。
-	// 这样不会因为读 APFS 中途出错，在卷里留下半截文件。
-	buf := &bytes.Buffer{}
-	if _, err := ct.Read(req.Vol, req.Path, buf); err != nil {
+	// 先落到本机临时文件，再从临时文件流式写卷。
+	//
+	// 原来是整个读进内存：一个 4 GiB 的文件就是 4 GiB 常驻内存，机器直接被打爆
+	// （几个请求并发就是 OOM）。临时文件还顺带保住了"读一半失败不留半截文件"。
+	tmp, err := os.CreateTemp("", "mxfs-apfs-*.part")
+	if err != nil {
+		failErr(w, err)
+		return
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}()
+	if _, err := ct.Read(req.Vol, req.Path, tmp); err != nil {
+		failErr(w, err)
+		return
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
 		failErr(w, err)
 		return
 	}
@@ -1533,7 +1621,7 @@ func (s *uiServer) apiAPFSImport(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, errors.New("目标目录不存在: "+dir))
 		return
 	}
-	n, werr := s.vfs.WriteFrom(target, bytes.NewReader(buf.Bytes()))
+	n, werr := s.vfs.WriteFrom(target, tmp)
 	if werr != nil {
 		failErr(w, werr)
 		return

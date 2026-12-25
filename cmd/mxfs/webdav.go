@@ -1,7 +1,10 @@
 package main
 
 import (
+	crand "crypto/rand"
 	"crypto/subtle"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -762,7 +765,7 @@ func (s *davServer) lock(w http.ResponseWriter, r *http.Request, p string) {
 		http.Error(w, "锁表已满（清理后仍超过上限），稍后再试", http.StatusInsufficientStorage)
 		return
 	}
-	token := fmt.Sprintf("opaquelocktoken:%d-%d", now.UnixNano(), len(s.locks))
+	token := newLockToken()
 	s.locks[p] = davLock{token: token, expires: now.Add(lockTTL)}
 	s.mu.Unlock()
 	if created {
@@ -770,6 +773,21 @@ func (s *davServer) lock(w http.ResponseWriter, r *http.Request, p string) {
 	} else {
 		s.writeLockBody(w, token, http.StatusOK)
 	}
+}
+
+// newLockToken 生成不可预测的锁令牌。
+//
+// 原来是 "块号-纳秒时间-锁数量" 拼出来的：同一个局域网上谁拿到口令，就能按
+// 大致时间推算出别人的令牌，然后伪造 If: 头把别人的锁"合法"顶掉。
+// 加锁是为了防止互相踩，令牌可预测等于没加。
+func newLockToken() string {
+	var b [16]byte
+	if _, err := crand.Read(b[:]); err != nil {
+		// 极端情况下退化：至少别给出可预测的固定值
+		binary.BigEndian.PutUint64(b[0:8], uint64(time.Now().UnixNano()))
+		binary.BigEndian.PutUint64(b[8:16], uint64(os.Getpid()))
+	}
+	return "opaquelocktoken:" + hex.EncodeToString(b[:])
 }
 
 // writeLockBody 输出 lockdiscovery 正文；令牌每次都不一样，别在别处硬编码。

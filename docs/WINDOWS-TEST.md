@@ -1,4 +1,4 @@
-# Windows 真机验收清单（v0.1.24）
+# Windows 真机验收清单（v0.1.25）
 
 这份清单只做一件事：在真实 Windows 11 上把「双击就能用的文件管理器」和「读 Mac 的 APFS 盘」验一遍。
 每步都有**预期**。不符合就把该步的命令和完整报错贴回来，不用自己判断是不是 bug。
@@ -15,7 +15,7 @@ Get-FileHash .\mxfs-windows-amd64.exe -Algorithm SHA256
 
 预期：哈希与 Release 里 `SHA256SUMS` 的 `mxfs-windows-amd64.exe` 那行一致。
 包里那个 `MergeXFS-Studio.exe` 就是 Release 的 `MergeXFS-Studio-amd64.exe`（只改了名字，字节完全一致），
-核对时对 `MergeXFS-Studio-amd64.exe` 那一行即可（应为 `f099c910…` 开头）。
+核对时对 `MergeXFS-Studio-amd64.exe` 那一行即可（哈希以本版 `SHA256SUMS` 为准）。
 
 ---
 
@@ -216,3 +216,47 @@ $d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
 - **APFS 只读**，且**读不了 FileVault 加密卷**（本版本不带解锁模块）。
 - `创建桌面图标.ps1` 首次运行可能撞 PowerShell 执行策略，用 `powershell -ExecutionPolicy Bypass -File .\创建桌面图标.ps1` 即可。
 - 默认卷 256 MiB 只是试用手感；要更大就 `ui .\x.mxfs --create --size 8G`。
+
+
+---
+
+## v0.1.25 新增：三条命令顺手验一下
+
+这三条都在同一个命令行窗口里跑（`mxfs.exe`），不需要界面。
+
+### A. 卷内查找
+
+```powershell
+.\mxfs.exe mkdir t.mxfs /2026 -p
+.\mxfs.exe put t.mxfs .\README.md /2026/照片-001.txt
+.\mxfs.exe find t.mxfs 照片
+.\mxfs.exe find t.mxfs '*.MD' -i -type f
+```
+
+预期：第一条 `find` 打出 `/2026/照片-001.txt` 和 `共 1 条`；第二条能命中 `.md` 文件（`-i` 忽略大小写）。
+
+### B. 快照对比
+
+```powershell
+.\mxfs.exe snap t.mxfs create before
+.\mxfs.exe put t.mxfs .\README.md /2026/新文件.txt
+.\mxfs.exe rm t.mxfs /2026/照片-001.txt
+.\mxfs.exe diff t.mxfs 1
+```
+
+预期：输出 `+ /2026/新文件.txt`、`- /2026/照片-001.txt`、`共 3 处差异：新增 1、删除 1、修改 1`
+（第三条是目录自身权限以外的变化；如果你看到 `~ /2026` 这种父目录行，说明版本不对，请贴回来）。
+
+### C. 加密卷体检（重点）
+
+```powershell
+.\mxfs.exe mkfs v.mxfs --size 64M --pass 'winpass1234'
+.\mxfs.exe put v.mxfs .\README.md /a.txt --pass 'winpass1234'
+.\mxfs.exe harden v.mxfs --pass 'winpass1234' --check
+.\mxfs.exe harden v.mxfs --pass 'winpass1234'
+.\mxfs.exe cat v.mxfs /a.txt --pass 'winpass1234'
+```
+
+预期：`--check` 报「旧格式（盐为 0）0 个」（新卷本来就是新格式）；`harden` 打印重封块数；
+最后 `cat` 原文一致。**如果你有 v0.1.24 或更早版本建的加密卷**，`--check` 会报出非 0 的旧块数，
+跑一次不带 `--check` 的 `harden` 洗掉它——之后请只用 v0.1.25+ 的二进制读这个卷。
