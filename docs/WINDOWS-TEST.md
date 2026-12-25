@@ -1,4 +1,4 @@
-# Windows 真机验收清单（v0.1.22）
+# Windows 真机验收清单（v0.1.22 起，也适用于 v0.1.23）
 
 这份清单只做一件事：在真实 Windows 11 上把「双击就能用的文件管理器」和「读 Mac 的 APFS 盘」验一遍。
 每步都有**预期**。不符合就把该步的命令和完整报错贴回来，不用自己判断是不是 bug。
@@ -177,6 +177,17 @@ Get-Process mxfs-windows-amd64 | Stop-Process -Force
 ```
 
 预期：能打开、`fsck` 报健康；被中断的文件要么不存在、要么完整，不出现半截乱码。
+
+再补一条（v0.1.23 的修复）：往小卷里灌几千个小文件时**不应**假装"空间不足"。
+
+```powershell
+$d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
+1..3000 | ForEach-Object { "x" | Out-File -Encoding ascii "$d\t-$_.txt" }
+.\mxfs-windows-amd64.exe import .\studio.mxfs .\tiny /tiny
+.\mxfs-windows-amd64.exe info .\studio.mxfs
+```
+
+预期：3000 个全部导入成功，`info` 里的"已用"远小于卷容量（旧版本会在第几千个时报"空间不足"，而 `info` 只用了几个 MiB）。
 
 ---
 
