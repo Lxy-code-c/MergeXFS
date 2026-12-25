@@ -39,7 +39,7 @@
 | junk | 2 | import 默认跳过 5 个跨系统元数据、`--keep-junk` 保留；export 默认也不铺回来 |
 | cross | 3 | `--casefold` 卷上大小写与 NFD/NFC 写法是同一个文件；`--xattrs/--times` 跨普通目录往返；折叠卷导入大小写同名两份都保住 |
 | ux | 4 | 大小单位自洽（`mkfs` 打印的 MiB/GiB 能原样回填）；未知特性位只能只读且给原因；16 条 700 字节属性都能读；稀疏文件 `get` 保留空洞 |
-| apfs | 3 | 真 dmg 解出容器与卷、列目录读文件内容对；导出到本地与导入 MergeXFS 两边 sha256 一致；非 APFS 文件 / 不存在路径 / 越界卷号都报错不崩 |
+| apfs | 3 | 真 dmg 解出容器与卷、列目录读文件内容对；导出到本地与导入 MergeDrive 两边 sha256 一致；非 APFS 文件 / 不存在路径 / 越界卷号都报错不崩 |
 | dav | 11 | WebDAV 读写/建目录/集合语义/移动复制/认证与只读/折叠卷互通/大文件 8 MiB 与 4 路并发/锁真的拦人/客户端兼容（Destination 解码、PROPPATCH 时间戳）、跨主机 Destination 400、锁令牌是 128 位随机且两次不同 |
 | ui | 12 | 图形界面：中文名上下载、409/400/404 状态码说真话、跨站 Origin 与 DNS rebinding 都挡、快照回滚真的回到旧版、只读全拒、8 线程并发上传内容一致；整卷搜索翻到深目录、分片续传错位分片回 409、多选打包是真 zip、APFS 面板能开 dmg 并导入、退出接口真把进程停掉且卷干净、错口令连错够多次会罚站（正确口令也先拒） |
 
@@ -58,8 +58,8 @@
 
 ## v0.1.5 新增的检查（日志与垃圾）
 
-- **事务日志三态**：空 / 陈旧 / 待生效，`mxfs journal` 要说得清；日志块 CRC 坏要能被 `fsck` 报出并可 `--repair` 清零
-- **定点掉电**：`MXFS_TEST_CRASH=journal` 让进程恰好死在"日志写完、超级块未写"的瞬间（这个窗口只有微秒级，随机 kill 撞不到），下次打开必须补齐
+- **事务日志三态**：空 / 陈旧 / 待生效，`mdrive journal` 要说得清；日志块 CRC 坏要能被 `fsck` 报出并可 `--repair` 清零
+- **定点掉电**：`MDRIVE_TEST_CRASH=journal` 让进程恰好死在"日志写完、超级块未写"的瞬间（这个窗口只有微秒级，随机 kill 撞不到），下次打开必须补齐
 - **跨系统垃圾**：`import` / `export` 默认跳过 `.DS_Store`、`._*`、`Thumbs.db`、`System Volume Information`、`$RECYCLE.BIN` 等；`--keep-junk` 才保留
 
 ## v0.1.9 新增的检查（折叠名字、元数据往返）
@@ -82,8 +82,8 @@
 `ui` 组 +1（共 11 项）：`POST /api/shutdown` 之后**进程必须自己退出**（GUI 版 exe 没有控制台可关，
 只能靠它），并且卷要安全关闭——重开后文件还在、`fsck` 健康。
 
-顺带说明为什么需要它：`MergeXFS-Studio.exe` 用 `-H=windowsgui` 链接，双击没有黑窗，
-出错也不会有人看 stderr，所以错误统一写 `%LOCALAPPDATA%\MergeXFS\studio.log` + 弹原生消息框。
+顺带说明为什么需要它：`MergeDrive-Studio.exe` 用 `-H=windowsgui` 链接，双击没有黑窗，
+出错也不会有人看 stderr，所以错误统一写 `%LOCALAPPDATA%\MergeDrive\studio.log` + 弹原生消息框。
 
 ## v0.1.23 新增的检查（写小文件不再假报空间不足）
 
@@ -107,7 +107,7 @@
 `apfs` 组（新包 `internal/apfs`）直接用 go-apfs 自带的 `test.dmg`（17,608 B，UDZO 内含 GPT）：
 
 - 识别容器与卷名、块大小、根目录条目；读文件内容与 `apfs extract` 导出的 sha256 一致；
-- `apfs import` 进 MergeXFS 卷后哈希仍一致（跨系统搬运不丢字节）；
+- `apfs import` 进 MergeDrive 卷后哈希仍一致（跨系统搬运不丢字节）；
 - 坏输入一律报错不崩：非 APFS 文件、不存在的路径、越界卷号。
 
 这一轮当场抓到并修掉的问题：
@@ -118,9 +118,9 @@
 4. **`apfs ls -l` 报"找不到 -l"**：标准库 `flag` 遇位置参数即停（UI/CLI 第二次踩同一个坑）→ 写手写参数解析，支持 `--x=v` 与 `--x v` 两种写法，未知开关明确报错。
 5. **APFS 时间全落 1970**：只做了量级折算没补 2001 纪元偏移 → 加 `978307200` 秒偏移，并做双向启发（补完跑到 366 天以外说明原值本就是 unix ns，直接返回）。
 
-## v0.1.21 新增的检查（图形界面 mxfs ui）
+## v0.1.21 新增的检查（图形界面 mdrive ui）
 
-`ui` 组 6 项，起的是**真实进程**（`mxfs ui <镜像> --addr 127.0.0.1:0 --no-open`），走的是真实 HTTP：
+`ui` 组 6 项，起的是**真实进程**（`mdrive ui <镜像> --addr 127.0.0.1:0 --no-open`），走的是真实 HTTP：
 
 1. **中文与空格名字**：上传 `/报告 2026.txt` 再下载，内容逐字节一致，且 `Content-Disposition` 必须带 `filename*=UTF-8''`（否则浏览器存成乱码）。
 2. **状态码说真话**：改名撞已有名字要 409 且**不许覆盖对方**、删根要 400、`/../../etc/passwd` 要 404、回滚不存在的快照要 404（不是 500）。

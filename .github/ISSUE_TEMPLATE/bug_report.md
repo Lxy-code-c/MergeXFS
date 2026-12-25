@@ -10,14 +10,14 @@ labels: bug
 
 **复现步骤**
 ```
-mxfs mkfs ...
-mxfs ...
+mdrive mkfs ...
+mdrive ...
 ```
 
 **环境**
 - 操作系统 / 架构：
-- mxfs 版本（`mxfs version`）：
-- 卷参数（`mxfs info` 输出）：
+- mdrive 版本（`mdrive version`）：
+- 卷参数（`mdrive info` 输出）：
 
 **补充**
-如果涉及数据问题，请附 `mxfs fsck` 的输出。
+如果涉及数据问题，请附 `mdrive fsck` 的输出。

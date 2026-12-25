@@ -15,21 +15,21 @@ import subprocess
 import sys
 import tempfile
 
-BIN = os.path.abspath(os.environ.get("MXFS", os.path.join(os.path.dirname(__file__), "..", "mxfs")))
-WORK = tempfile.mkdtemp(prefix="mxfs-audit-")
+BIN = os.path.abspath(os.environ.get("MDRIVE", os.path.join(os.path.dirname(__file__), "..", "mdrive")))
+WORK = tempfile.mkdtemp(prefix="mdrive-audit-")
 results = []  # (组, 名称, 是否通过, 细节)
 
 
 def mx(*args, ok=None, timeout=120):
-    """跑一条 mxfs 命令。ok=True 要求成功，False 要求失败，None 不关心。"""
+    """跑一条 mdrive 命令。ok=True 要求成功，False 要求失败，None 不关心。"""
     p = subprocess.run([BIN, *map(str, args)], capture_output=True, timeout=timeout, cwd=WORK)
     err = p.stderr.decode(errors="replace")
     # 任何命令都不许 panic，也不许把内部细节糊到用户脸上
-    assert "panic:" not in err and "goroutine " not in err, f"命令 panic 了: mxfs {' '.join(map(str, args))}\n{err[:800]}"
+    assert "panic:" not in err and "goroutine " not in err, f"命令 panic 了: mdrive {' '.join(map(str, args))}\n{err[:800]}"
     if ok is True:
-        assert p.returncode == 0, f"应当成功却失败(rc={p.returncode}): mxfs {' '.join(map(str, args))}\n{err[:400]}"
+        assert p.returncode == 0, f"应当成功却失败(rc={p.returncode}): mdrive {' '.join(map(str, args))}\n{err[:400]}"
     if ok is False:
-        assert p.returncode != 0, f"应当失败却成功: mxfs {' '.join(map(str, args))}"
+        assert p.returncode != 0, f"应当失败却成功: mdrive {' '.join(map(str, args))}"
         assert err.strip() != "", "失败了却没有错误信息"
     return p
 
@@ -672,7 +672,7 @@ def _():
 
 @case("misc", "version 打印版本号，bench 小容量也能跑完")
 def _():
-    assert mx("version").stdout.decode().startswith("mxfs "), mx("version").stdout
+    assert mx("version").stdout.decode().startswith("mdrive "), mx("version").stdout
     p = img("mb.mxfs", size="16M")
     q = mx("bench", p, "--size", "4M", timeout=300)
     assert q.returncode == 0
@@ -709,7 +709,7 @@ def _():
     mx("put", p, wf("o.bin", b"old"), "/t")
     import subprocess as sp
     q = sp.run([BIN, "put", p, wf("n.bin", b"new-content"), "/t"],
-               capture_output=True, env={**os.environ, "MXFS_TEST_CRASH": "journal"})
+               capture_output=True, env={**os.environ, "MDRIVE_TEST_CRASH": "journal"})
     assert q.returncode != 0, "注入的掉电没有生效"
     info = mx("info", p).stdout.decode()
     assert "按日志补齐" in info, info
@@ -1226,7 +1226,7 @@ def _():
     for mode in ("data", "tree", "grow"):
         p = img(f"win-{mode}.mxfs")
         mx("put", p, wf("win-old.txt", b"old-content\n"), "/target")
-        env = dict(os.environ, MXFS_TEST_CRASH=mode)
+        env = dict(os.environ, MDRIVE_TEST_CRASH=mode)
         if mode == "grow":
             r = subprocess.run([BIN, "grow", p, "96M"], capture_output=True, env=env, cwd=WORK, timeout=120)
         else:
@@ -1549,7 +1549,7 @@ def _():
 
 
 class ui:
-    """起一个 mxfs ui（图形界面）服务，用标准库直接说 HTTP 话。"""
+    """起一个 mdrive ui（图形界面）服务，用标准库直接说 HTTP 话。"""
 
     def __init__(self, image, *args):
         import re
@@ -1873,7 +1873,7 @@ def _():
     assert "APFS" in r.stdout.decode(errors="replace"), r.stdout[:200]
 
 
-@case("apfs", "APFS 只读：导出到本地与导入 MergeXFS，两边 sha256 一致")
+@case("apfs", "APFS 只读：导出到本地与导入 MergeDrive，两边 sha256 一致")
 def _():
     import hashlib
     import os as _os

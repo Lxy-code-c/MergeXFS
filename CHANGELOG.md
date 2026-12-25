@@ -1,5 +1,30 @@
 # 版本记录
 
+## v0.1.27 — 品牌全套改名 MergeDrive（命令行 `mxfs` → `mdrive`）
+
+这一轮只做品牌与命名统一，**磁盘格式与老卷完全兼容**，不删任何功能。
+
+### 改了什么
+
+- 产品品牌：`MergeXFS` → `MergeDrive`；图形界面 `MergeXFS Studio` → `MergeDrive Studio`。
+- 命令行命令与二进制：`mxfs` → `mdrive`；交付包内 `mxfs.exe` → `mdrive.exe`；GUI 产物
+  `MergeXFS-Studio-*.exe` → `MergeDrive-Studio-*.exe`。
+- Go module 路径：`mergexfs` → `mergedrive`；本地 replace 第三方 `lzgo` 模块同步改名。
+- 前端存储键：`mxfs-fav` / `mxfs-theme` → `mdrive-fav` / `mdrive-theme`。
+- 内部环境变量：`MXFS_PASS` / `MXFS_NEW_PASS` / `MXFS_TEST_CRASH` →
+  `MDRIVE_PASS` / `MDRIVE_NEW_PASS` / `MDRIVE_TEST_CRASH`；测试脚本与 CI 同步。
+- 脚本、打包、CI、README 与全部 docs 文档中的品牌、命令、产物名一并更新。
+
+### 刻意保留（改了会破坏老卷往返兼容）
+
+- 卷镜像扩展名 `.mxfs`；磁盘超级块魔数 `MXFS0001`、日志魔数 `MXFSJRN1`；元数据文件名
+  `.mxfs-meta.json`——老卷继续用新程序打开、新程序写的老格式卷也能被旧版读取。
+- GitHub 仓库路径 `Lxy-code-c/MergeXFS` 与历史 Release 不动。
+
+### 验证
+
+- 单测 132 条全过、`-race` 干净；行为审计 106 项全过；端到端 12 步通过；kill -9 掉电 6 轮通过。
+
 ## v0.1.26 — 第二轮漏洞排查：读入内存/上传/跨主机 URL 三处加固；新增 usage 占用统计
 
 继续按类扫（导入与链接、坏镜像解析、WebDAV 边界、资源耗尽、打包下载）。这一轮没有再出现

@@ -1,6 +1,6 @@
 package main
 
-// MergeXFS Studio（mxfs ui）的后端接口测试。
+// MergeDrive Studio（mdrive ui）的后端接口测试。
 //
 // 这里刻意不用"造一个假 FS"，而是真建一个镜像文件、真起一个 httptest 服务、
 // 真发 HTTP 请求：界面上点一下会发生什么，这里就是什么（包括状态码与错误文案）。
@@ -18,8 +18,8 @@ import (
 	"strings"
 	"testing"
 
-	"mergexfs/internal/disk"
-	ifs "mergexfs/internal/fs"
+	"mergedrive/internal/disk"
+	ifs "mergedrive/internal/fs"
 )
 
 // uiTestServer 建一个临时镜像 + 图形界面服务。hosts 在服务起来后才能确定，
@@ -633,7 +633,7 @@ func TestUIAPFSBrowseAndImport(t *testing.T) {
 		t.Fatalf("导入落点 = %v", out["path"])
 	}
 
-	// 真读回 MergeXFS 卷比对内容，不能只看返回值
+	// 真读回 MergeDrive 卷比对内容，不能只看返回值
 	resp, err := http.Get(srv.URL + "/api/download?path=" + url.QueryEscape("/frommac/README.md"))
 	if err != nil {
 		t.Fatal(err)

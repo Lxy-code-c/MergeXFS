@@ -1,6 +1,6 @@
 package main
 
-// mxfs ui —— 内建的图形界面（MergeXFS Studio）。
+// mdrive ui —— 内建的图形界面（MergeDrive Studio）。
 //
 // 设计取舍：
 //   - 不依赖 Electron / 浏览器插件 / 任何 CDN：一个子命令起一个本地 HTTP 服务，
@@ -36,9 +36,9 @@ import (
 	"sync"
 	"time"
 
-	"mergexfs/internal/apfs"
-	"mergexfs/internal/disk"
-	ifs "mergexfs/internal/fs"
+	"mergedrive/internal/apfs"
+	"mergedrive/internal/disk"
+	ifs "mergedrive/internal/fs"
 )
 
 //go:embed ui_assets
@@ -74,12 +74,12 @@ type uiServer struct {
 }
 
 func cmdUI(args []string) error {
-	// 手写解析（与 mxfs webdav 一致）：Go 的 flag 遇到第一个位置参数就停，
+	// 手写解析（与 mdrive webdav 一致）：Go 的 flag 遇到第一个位置参数就停，
 	// 而"镜像路径在最前面"是所有人的自然写法，用 flag 会把后面的 --create/--size
 	// 全当位置参数吞掉，用户看到的就是"加了 --create 还说镜像不存在"。
 	imgPath := ""
 	addr := "127.0.0.1:8388"
-	pass := os.Getenv("MXFS_PASS")
+	pass := os.Getenv("MDRIVE_PASS")
 	size := "256M"
 	var user, httpPass string
 	var ro, create, noOpen bool
@@ -133,7 +133,7 @@ func cmdUI(args []string) error {
 		case a == "--no-open":
 			noOpen = true
 		case a == "-h" || a == "--help":
-			fmt.Print("用法: mxfs ui <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--pass 口令] [--ro] [--user 用户 --http-pass 口令] [--no-open]\n")
+			fmt.Print("用法: mdrive ui <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--pass 口令] [--ro] [--user 用户 --http-pass 口令] [--no-open]\n")
 			return nil
 		case strings.HasPrefix(a, "-"):
 			return fmt.Errorf("ui: 不认识的参数 %s", a)
@@ -145,13 +145,13 @@ func cmdUI(args []string) error {
 		}
 	}
 	if imgPath == "" {
-		// 双击 exe（或直接敲 `mxfs ui`）也该能用：默认在用户目录下开一个 Studio 卷。
+		// 双击 exe（或直接敲 `mdrive ui`）也该能用：默认在用户目录下开一个 Studio 卷。
 		// 这是"把它做成一个真应用"的最后一步——不该逼人先想好镜像路径。
 		home, herr := os.UserHomeDir()
 		if herr != nil || home == "" {
 			home = "."
 		}
-		base := filepath.Join(home, "MergeXFS")
+		base := filepath.Join(home, "MergeDrive")
 		if err := os.MkdirAll(base, 0o755); err != nil {
 			return fmt.Errorf("建目录 %s: %w", base, err)
 		}
@@ -233,7 +233,7 @@ func cmdUI(args []string) error {
 		_ = srv.Shutdown(ctx)
 	}
 	url := fmt.Sprintf("http://%s/", browsableAddr(ln.Addr().String(), s.port))
-	fmt.Printf("MergeXFS Studio 已启动：%s\n", url)
+	fmt.Printf("MergeDrive Studio 已启动：%s\n", url)
 	fmt.Printf("  镜像: %s（%s）\n", imgPath, volumeDesc(vfs))
 	if s.wildcard {
 		fmt.Printf("  提示: 正在监听所有网卡，同网段的人用 http://<本机IP>:%s/ 访问（需要 --user/--http-pass）\n", s.port)
@@ -313,7 +313,7 @@ func (s *uiServer) wrap(h http.Handler) http.Handler {
 		}
 		if s.user != "" {
 			if !s.authOK(r) {
-				w.Header().Set("WWW-Authenticate", `Basic realm="MergeXFS Studio"`)
+				w.Header().Set("WWW-Authenticate", `Basic realm="MergeDrive Studio"`)
 				http.Error(w, "需要认证", http.StatusUnauthorized)
 				return
 			}
@@ -413,7 +413,7 @@ func clientIP(remoteAddr string) string {
 // sweepStaleParts 删掉 24 小时前没后续的分片临时文件，
 // 否则用户上传到大半取消一次，临时目录里就永远躺着半截文件。
 func sweepStaleParts() {
-	ents, err := filepath.Glob(filepath.Join(os.TempDir(), "mxfs-up-*.part"))
+	ents, err := filepath.Glob(filepath.Join(os.TempDir(), "mdrive-up-*.part"))
 	if err != nil {
 		return
 	}
@@ -1110,7 +1110,7 @@ func (s *uiServer) apiGrow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 镜像文件本身要先变长，否则 fs.Grow 只会报"设备只有 N 块"。
-	// 顺序与 mxfs grow 一致：dev 扩容 → fs.Grow 写超级块。
+	// 顺序与 mdrive grow 一致：dev 扩容 → fs.Grow 写超级块。
 	if nblk > s.dev.NumBlocks() {
 		if err := s.dev.Grow(nblk); err != nil {
 			fail(w, http.StatusConflict, fmt.Errorf("扩容镜像文件: %w", err))
@@ -1237,7 +1237,7 @@ const maxUploadPartBytes = 4 << 30
 // 续传时把别人的字节当成自己的（审计里就是被这个咬到的）。
 func (s *uiServer) uploadPartPath(dir, name string) string {
 	h := sha256.Sum256([]byte(s.path + "\x00" + dir + "\x00" + name))
-	return filepath.Join(os.TempDir(), "mxfs-up-"+hex.EncodeToString(h[:8])+".part")
+	return filepath.Join(os.TempDir(), "mdrive-up-"+hex.EncodeToString(h[:8])+".part")
 }
 
 func (s *uiServer) uploadParams(r *http.Request) (dir, name, target string, err error) {
@@ -1449,7 +1449,7 @@ func (s *uiServer) apiArchive(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 
-	name := fmt.Sprintf("mxfs-%s.zip", time.Now().Format("20060102-150405"))
+	name := fmt.Sprintf("mdrive-%s.zip", time.Now().Format("20060102-150405"))
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+davEscape(name))
 	w.Header().Set("Cache-Control", "no-store")
@@ -1485,8 +1485,8 @@ func (x *writerOnly) Write(p []byte) (int, error) { return x.w.Write(p) }
 
 // ---- APFS 只读浏览（Studio 的「外接磁盘」面板） ----
 //
-// 三件套：open 打开一块盘/一个 dmg，ls 列目录，import 把 APFS 里的文件写进 MergeXFS 卷。
-// 打开与浏览全程只读；import 只往 MergeXFS 卷写，绝不回写 APFS 盘。
+// 三件套：open 打开一块盘/一个 dmg，ls 列目录，import 把 APFS 里的文件写进 MergeDrive 卷。
+// 打开与浏览全程只读；import 只往 MergeDrive 卷写，绝不回写 APFS 盘。
 
 type apfsOpenReq struct {
 	Path       string `json:"path"`
@@ -1591,11 +1591,11 @@ func (s *uiServer) apiAPFSImport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if st.Type == "dir" {
-		fail(w, http.StatusBadRequest, errors.New("这里只导入单个文件；整个目录请用命令行 mxfs apfs import"))
+		fail(w, http.StatusBadRequest, errors.New("这里只导入单个文件；整个目录请用命令行 mdrive apfs import"))
 		return
 	}
 	if st.Size > 4<<30 {
-		fail(w, http.StatusBadRequest, fmt.Errorf("这个文件 %s，超过 4 GiB，请用命令行 mxfs apfs import 导", humanBytes(int64(st.Size))))
+		fail(w, http.StatusBadRequest, fmt.Errorf("这个文件 %s，超过 4 GiB，请用命令行 mdrive apfs import 导", humanBytes(int64(st.Size))))
 		return
 	}
 	dir := cleanUIPath(req.Dir)
@@ -1610,7 +1610,7 @@ func (s *uiServer) apiAPFSImport(w http.ResponseWriter, r *http.Request) {
 	//
 	// 原来是整个读进内存：一个 4 GiB 的文件就是 4 GiB 常驻内存，机器直接被打爆
 	// （几个请求并发就是 OOM）。临时文件还顺带保住了"读一半失败不留半截文件"。
-	tmp, err := os.CreateTemp("", "mxfs-apfs-*.part")
+	tmp, err := os.CreateTemp("", "mdrive-apfs-*.part")
 	if err != nil {
 		failErr(w, err)
 		return

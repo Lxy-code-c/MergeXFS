@@ -11,14 +11,14 @@ import subprocess
 import sys
 import tempfile
 
-BIN = os.environ.get("MXFS", os.path.join(os.path.dirname(__file__), "..", "mxfs"))
+BIN = os.environ.get("MDRIVE", os.path.join(os.path.dirname(__file__), "..", "mdrive"))
 BIN = os.path.abspath(BIN)
 
 
 def run(*args, ok=True):
     p = subprocess.run([BIN, *args], capture_output=True)
     if ok and p.returncode != 0:
-        raise SystemExit(f"命令失败: mxfs {' '.join(args)}\n{p.stderr.decode()}")
+        raise SystemExit(f"命令失败: mdrive {' '.join(args)}\n{p.stderr.decode()}")
     return p
 
 
@@ -64,7 +64,7 @@ def main():
     seed = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     steps = int(sys.argv[2]) if len(sys.argv) > 2 else 200
     rnd = random.Random(seed)
-    work = tempfile.mkdtemp(prefix=f"mxfs-stress{seed}-")
+    work = tempfile.mkdtemp(prefix=f"mdrive-stress{seed}-")
     img = os.path.join(work, "s.mxfs")
     model = Model()
     run("mkfs", img, "--size", "24M", "--label", f"压测{seed}")

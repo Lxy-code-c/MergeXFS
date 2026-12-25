@@ -6,7 +6,7 @@ import (
 	"crypto/rand"
 	"fmt"
 
-	"mergexfs/internal/disk"
+	"mergedrive/internal/disk"
 )
 
 // 钥匙槽（v2）：卷的数据密钥（DEK）与口令分开。

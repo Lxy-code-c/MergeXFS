@@ -14,7 +14,7 @@ import (
 	"sort"
 	"sync"
 
-	"mergexfs/internal/disk"
+	"mergedrive/internal/disk"
 )
 
 const (

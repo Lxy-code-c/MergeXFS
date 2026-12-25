@@ -7,7 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"mergexfs/internal/fs"
+	"mergedrive/internal/fs"
 )
 
 // 目标系统默认是否大小写不敏感。导出到这类系统时，"README" 和 "readme"

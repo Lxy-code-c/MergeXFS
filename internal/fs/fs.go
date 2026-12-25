@@ -9,11 +9,11 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"mergexfs/internal/btree"
-	"mergexfs/internal/disk"
+	"mergedrive/internal/btree"
+	"mergedrive/internal/disk"
 )
 
-// FS 是一个已挂载（已打开）的 MergeXFS 实例。
+// FS 是一个已挂载（已打开）的 MergeDrive 实例。
 type FS struct {
 	dev    disk.BlockIO
 	sealer *disk.Sealer
@@ -269,7 +269,7 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 	// 免得老版本对着新卷乱写（折叠卷 bit4 就是这类）。读仍然可用。
 	if unknown := fs.sup.Flags &^ allKnownFlags; unknown != 0 {
 		fs.ro = true
-		fs.roReason = fmt.Sprintf("卷带有本版本不认识的特性位 %#x，只能只读打开（换新版 mxfs，或复制一份到旧格式再用）", unknown)
+		fs.roReason = fmt.Sprintf("卷带有本版本不认识的特性位 %#x，只能只读打开（换新版 mdrive，或复制一份到旧格式再用）", unknown)
 	}
 	fs.used = newBitset(sup.TotalBlocks)
 	// 事务日志：上次提交只写完了日志、没来得及写超级块（掉电/被杀），
@@ -313,7 +313,7 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 			}
 		}
 		if err != nil {
-			return nil, fmt.Errorf("%w: 根节点不可读: %v（树节点只有一份，可试 mxfs fsck <镜像> --repair 回退到上一个代次的树）", ErrCorrupt, err)
+			return nil, fmt.Errorf("%w: 根节点不可读: %v（树节点只有一份，可试 mdrive fsck <镜像> --repair 回退到上一个代次的树）", ErrCorrupt, err)
 		}
 	}
 	fs.tree = tr
@@ -409,7 +409,7 @@ func (fs *FS) Begin() *Txn {
 // reclaimIfTight 在空闲块快见底时先回收垃圾块，再开事务。
 //
 // 为什么要它：写时复制每次提交都会留下上一代的树节点，这些块在"下次打开"或手动
-// `mxfs gc` 之前都还挂在占用位图上。往里灌几千个小文件（每个文件要重写一遍
+// `mdrive gc` 之前都还挂在占用位图上。往里灌几千个小文件（每个文件要重写一遍
 // 根→内节点→叶子的路径）时，卷会以"每个文件几 KiB 垃圾"的速度虚胖，
 // 于是明明还剩 240 MiB 就先报"空间不足"——用户看到的是假话。
 //
@@ -464,7 +464,7 @@ func (tx *Txn) Commit() error {
 
 	// 测试注入（data）：数据块与索引都写完了、但新根还没被任何地方引用。
 	// 真实掉电在这一瞬间的后果是"改动整体消失、块被漏掉"，绝不能是"旧文件被写坏"。
-	if os.Getenv("MXFS_TEST_CRASH") == "data" {
+	if os.Getenv("MDRIVE_TEST_CRASH") == "data" {
 		os.Exit(96)
 	}
 	root, err := fs.tree.Commit(fs)
@@ -481,7 +481,7 @@ func (tx *Txn) Commit() error {
 		return err
 	}
 	// 测试注入（tree）：新树已落盘但日志/超级块都还没写。此时卷必须还是旧样子。
-	if os.Getenv("MXFS_TEST_CRASH") == "tree" {
+	if os.Getenv("MDRIVE_TEST_CRASH") == "tree" {
 		os.Exit(95)
 	}
 	// 组装"下一代的超级块"，先写进事务日志并落盘。
@@ -500,9 +500,9 @@ func (tx *Txn) Commit() error {
 		fs.releaseAllocated()
 		return err
 	}
-	// 测试注入：MXFS_TEST_CRASH=journal 时在"日志写完、超级块未写"的一瞬间退出，
+	// 测试注入：MDRIVE_TEST_CRASH=journal 时在"日志写完、超级块未写"的一瞬间退出，
 	// 用来复现真正的掉电窗口（否则靠 kill 撞这个微秒级窗口几乎撞不到）。
-	if os.Getenv("MXFS_TEST_CRASH") == "journal" {
+	if os.Getenv("MDRIVE_TEST_CRASH") == "journal" {
 		os.Exit(97)
 	}
 	fs.curAlloc = fs.curAlloc[:0]
@@ -823,7 +823,7 @@ func (fs *FS) Grow(nblk uint64) error {
 	fs.sup.Gen++
 	// 测试注入（grow）：镜像文件已经变大、超级块还是旧的。
 	// 掉电在这一刻必须表现为"卷还是原来大小、能正常读写"，而不是半个新尺寸。
-	if os.Getenv("MXFS_TEST_CRASH") == "grow" {
+	if os.Getenv("MDRIVE_TEST_CRASH") == "grow" {
 		os.Exit(94)
 	}
 	if err := fs.writeSuper(); err != nil {

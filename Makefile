@@ -1,4 +1,4 @@
-BIN     := mxfs
+BIN     := mdrive
 GO      ?= go
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -s -w -X main.version=$(VERSION)
@@ -8,10 +8,10 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 all: build
 
 build:
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/mxfs
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/mdrive
 
 fuse:
-	$(GO) build -tags fuse -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)-fuse ./cmd/mxfs
+	$(GO) build -tags fuse -trimpath -ldflags "$(LDFLAGS)" -o $(BIN)-fuse ./cmd/mdrive
 
 test:
 	$(GO) test ./... -count=1

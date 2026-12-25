@@ -5,7 +5,7 @@ import (
 	"path"
 	"strings"
 
-	"mergexfs/internal/btree"
+	"mergedrive/internal/btree"
 )
 
 // joinPath 拼接卷内路径，避免出现 "//"。

@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"mergexfs/internal/disk"
+	"mergedrive/internal/disk"
 )
 
 // TestTruncateZeroesTail 截短再伸长时，旧的尾巴不能重新露出来。

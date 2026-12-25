@@ -6,8 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"mergexfs/internal/btree"
-	"mergexfs/internal/disk"
+	"mergedrive/internal/btree"
+	"mergedrive/internal/disk"
 )
 
 // FsckReport 是体检结果。

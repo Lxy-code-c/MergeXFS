@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"mergexfs/internal/btree"
+	"mergedrive/internal/btree"
 )
 
 func bigXattr(n int, ch byte) []byte {

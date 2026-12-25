@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MergeXFS Studio</title>
+<title>MergeDrive Studio</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%234f8cff'/%3E%3Ctext x='16' y='23' font-size='19' font-family='sans-serif' font-weight='700' fill='white' text-anchor='middle'%3EM%3C/text%3E%3C/svg%3E">
 <style>
 :root{
@@ -221,7 +221,7 @@ pre.report{margin:0;background:var(--card);border:1px solid var(--line);border-r
 <body>
 <div class="app">
   <aside>
-    <div class="brand"><div class="logo">M</div><span>MergeXFS Studio</span></div>
+    <div class="brand"><div class="logo">M</div><span>MergeDrive Studio</span></div>
     <div>
       <div class="side-title" style="display:flex;justify-content:space-between;align-items:center">
         <span>位置</span><button id="btnFav" title="收藏当前目录" style="color:var(--accent);font-size:16px">＋</button>
@@ -608,8 +608,8 @@ document.addEventListener("click", async (ev)=>{
 });
 
 /* ---------- 收藏 ---------- */
-function bookmarks(){ try{ return JSON.parse(localStorage.getItem("mxfs-fav")||"[]"); }catch(e){ return []; } }
-function saveBookmarks(list){ localStorage.setItem("mxfs-fav", JSON.stringify(list)); renderBookmarks(); }
+function bookmarks(){ try{ return JSON.parse(localStorage.getItem("mdrive-fav")||"[]"); }catch(e){ return []; } }
+function saveBookmarks(list){ localStorage.setItem("mdrive-fav", JSON.stringify(list)); renderBookmarks(); }
 function renderBookmarks(){
   const list = bookmarks();
   if(!list.length){ $("bookmarks").innerHTML = `<div class="hint" style="padding:0 8px;font-size:11.5px">点上面的 ＋ 收藏当前目录</div>`; return; }
@@ -1009,11 +1009,11 @@ $("btnGrow").onclick = doGrow;
 
 // GUI 版 exe 没有控制台窗口可关，界面里必须能自己停服务（否则只能去任务管理器杀）。
 const doQuit = ()=>{
-  if(!confirm("退出 MergeXFS Studio？服务会停止，卷会被安全关闭，浏览器里这个页面随之失效。")) return;
+  if(!confirm("退出 MergeDrive Studio？服务会停止，卷会被安全关闭，浏览器里这个页面随之失效。")) return;
   postJSON("/api/shutdown",{})
     .then(()=>{
       document.body.innerHTML = '<div style="padding:48px;font:16px/1.8 system-ui;color:#888">'
-        + '已退出。可以关掉这个页面了；要再用请重新双击 MergeXFS Studio。</div>';
+        + '已退出。可以关掉这个页面了；要再用请重新双击 MergeDrive Studio。</div>';
     })
     .catch(e=>toast(e.message,"bad"));
 };
@@ -1114,7 +1114,7 @@ async function apfsList(){
         <div class="mono muted">${e.dir?"—":human(e.size)}</div>
         <div style="text-align:right">${e.dir?"":`<button class="btn sm" data-apimp="${i}">导入</button>`}</div>
       </div>`).join("")}</div>
-      <div class="hint" style="margin-top:8px">导入 = 把该文件复制进当前 MergeXFS 卷的 ${esc(S.path)}（只读源，不改 APFS 盘）。</div>`;
+      <div class="hint" style="margin-top:8px">导入 = 把该文件复制进当前 MergeDrive 卷的 ${esc(S.path)}（只读源，不改 APFS 盘）。</div>`;
     document.querySelectorAll("[data-apent]").forEach(el=>{
       el.onclick = ()=>{ const e = ents[Number(el.dataset.apent)]; if(e.dir){ A.path = (A.path==="/"?"":A.path)+"/"+e.name; apfsList(); } };
     });
@@ -1137,12 +1137,12 @@ async function apfsList(){
 $("btnAPFS").onclick = openAPFS;
 
 /* ---------- 主题 ---------- */
-const savedTheme = localStorage.getItem("mxfs-theme");
+const savedTheme = localStorage.getItem("mdrive-theme");
 if(savedTheme) document.documentElement.dataset.theme = savedTheme;
 $("btnTheme").onclick = ()=>{
   const cur = document.documentElement.dataset.theme === "light" ? "" : "light";
   if(cur) document.documentElement.dataset.theme = cur; else delete document.documentElement.dataset.theme;
-  localStorage.setItem("mxfs-theme", cur||"dark");
+  localStorage.setItem("mdrive-theme", cur||"dark");
 };
 
 /* ---------- 启动 ---------- */

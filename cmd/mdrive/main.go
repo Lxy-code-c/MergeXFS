@@ -1,4 +1,4 @@
-// mxfs 是 MergeXFS 的命令行工具：格式化、读写、快照、体检、压测、挂载。
+// mdrive 是 MergeDrive 的命令行工具：格式化、读写、快照、体检、压测、挂载。
 package main
 
 import (
@@ -17,62 +17,62 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"mergexfs/internal/disk"
-	"mergexfs/internal/fs"
+	"mergedrive/internal/disk"
+	"mergedrive/internal/fs"
 )
 
-const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
+const usage = `MergeDrive (mdrive) — 跨系统统一文件系统
 
 用法:
-  mxfs mkfs <镜像> --size 64M [--pass 口令] [--no-compress] [--no-dedup] [--replicas 2] [--label 名称] [--casefold]
-  mxfs info <镜像>
-  mxfs ls   <镜像> [路径] [-l]
-  mxfs stat <镜像> <路径>
-  mxfs cat  <镜像> <路径> [--limit 10M] [--force]
-  mxfs put  <镜像> <本地文件> <目标路径>
-  mxfs get  <镜像> <路径> <本地文件> [--dense]
-  mxfs mkdir <镜像> <路径> [-p]
-  mxfs rm   <镜像> <路径> [-r]
-  mxfs cp   <镜像> <源> <目标> [-r]     # 复制（数据块共享，几乎不占空间）
-  mxfs journal <镜像>                     # 查看事务日志（掉电补齐用）
-  mxfs mv   <镜像> <旧路径> <新路径>
-  mxfs chmod <镜像> <路径> <八进制权限>
-  mxfs link <镜像> <已存在路径> <新路径>
-  mxfs symlink <镜像> <目标> <链接路径>
-  mxfs truncate <镜像> <路径> <新大小>   # 截断/扩展（扩展部分是稀疏空洞）
-  mxfs xattr-set <镜像> <路径> <属性名> <值> | --from <本地文件>
-  mxfs xattr-get <镜像> <路径> <属性名> [--to 本地文件]
-  mxfs extents <镜像> <路径> [--all]    # 打印数据块映射（诊断用）
-  mxfs df   <镜像>
-  mxfs fsck <镜像> [--repair]
-  mxfs gc   <镜像>
-  mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
-  mxfs find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]   # 卷里按名字找
-  mxfs diff <镜像> <快照 id> [-q]        # 快照和现在比：新增/删除/修改
-  mxfs usage <镜像> [路径]               # 统计目录/文件占用与文件数
-  mxfs ui   <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--no-open]   # 图形界面（不给镜像就用 ~/MergeXFS/studio.mxfs）
-  mxfs apfs info|vols|ls|cat|extract|import|snaps <dmg|img|设备> …              # 读 Mac 的 APFS 盘（只读）
-  mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]
-  mxfs harden <镜像>                     # 加密卷逐块换 nonce 盐（修老卷的 nonce 复用）
-  mxfs grow <镜像> <新大小>
-  mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]
-  mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]
-  mxfs bench <镜像> [--size 64M]
-  mxfs mount <镜像> <挂载点>              # 需要 -tags fuse 构建
-  mxfs webdav <镜像> [--addr 127.0.0.1:8080] [--user 用户 --http-pass 口令] [--ro]
+  mdrive mkfs <镜像> --size 64M [--pass 口令] [--no-compress] [--no-dedup] [--replicas 2] [--label 名称] [--casefold]
+  mdrive info <镜像>
+  mdrive ls   <镜像> [路径] [-l]
+  mdrive stat <镜像> <路径>
+  mdrive cat  <镜像> <路径> [--limit 10M] [--force]
+  mdrive put  <镜像> <本地文件> <目标路径>
+  mdrive get  <镜像> <路径> <本地文件> [--dense]
+  mdrive mkdir <镜像> <路径> [-p]
+  mdrive rm   <镜像> <路径> [-r]
+  mdrive cp   <镜像> <源> <目标> [-r]     # 复制（数据块共享，几乎不占空间）
+  mdrive journal <镜像>                     # 查看事务日志（掉电补齐用）
+  mdrive mv   <镜像> <旧路径> <新路径>
+  mdrive chmod <镜像> <路径> <八进制权限>
+  mdrive link <镜像> <已存在路径> <新路径>
+  mdrive symlink <镜像> <目标> <链接路径>
+  mdrive truncate <镜像> <路径> <新大小>   # 截断/扩展（扩展部分是稀疏空洞）
+  mdrive xattr-set <镜像> <路径> <属性名> <值> | --from <本地文件>
+  mdrive xattr-get <镜像> <路径> <属性名> [--to 本地文件]
+  mdrive extents <镜像> <路径> [--all]    # 打印数据块映射（诊断用）
+  mdrive df   <镜像>
+  mdrive fsck <镜像> [--repair]
+  mdrive gc   <镜像>
+  mdrive snap <镜像> create <名称> | list | rm <id> | rollback <id>
+  mdrive find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]   # 卷里按名字找
+  mdrive diff <镜像> <快照 id> [-q]        # 快照和现在比：新增/删除/修改
+  mdrive usage <镜像> [路径]               # 统计目录/文件占用与文件数
+  mdrive ui   <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--no-open]   # 图形界面（不给镜像就用 ~/MergeDrive/studio.mxfs）
+  mdrive apfs info|vols|ls|cat|extract|import|snaps <dmg|img|设备> …              # 读 Mac 的 APFS 盘（只读）
+  mdrive rekey <镜像> --new-pass 新口令 [--pass 旧口令]
+  mdrive harden <镜像>                     # 加密卷逐块换 nonce 盐（修老卷的 nonce 复用）
+  mdrive grow <镜像> <新大小>
+  mdrive export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]
+  mdrive import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]
+  mdrive bench <镜像> [--size 64M]
+  mdrive mount <镜像> <挂载点>              # 需要 -tags fuse 构建
+  mdrive webdav <镜像> [--addr 127.0.0.1:8080] [--user 用户 --http-pass 口令] [--ro]
                                           # 不用 root/FUSE，Windows/macOS 直接挂 WebDAV
-  mxfs version                            # 打印版本
+  mdrive version                            # 打印版本
 
-不给子命令直接运行会打开图形界面（双击 mxfs.exe 即可），默认卷在 ~/MergeXFS/studio.mxfs。
+不给子命令直接运行会打开图形界面（双击 mdrive.exe 即可），默认卷在 ~/MergeDrive/studio.mxfs。
 
-口令也可用环境变量 MXFS_PASS 提供。
+口令也可用环境变量 MDRIVE_PASS 提供。
 `
 
 // version 由构建脚本注入（-X main.version=...），源码直接运行时为 dev。
 var version = "dev"
 
 // bootStudio 由构建脚本注入（-X main.bootStudio=1）：专供 Windows 的 GUI 子系统版本
-// "MergeXFS Studio.exe" 用——那种 exe 没有控制台，不能走"是不是终端"的判断，
+// "MergeDrive Studio.exe" 用——那种 exe 没有控制台，不能走"是不是终端"的判断，
 // 一启动就必须直接开界面，出错也只能写日志 + 弹窗，不能只往 stderr 打印。
 var bootStudio = ""
 
@@ -82,10 +82,10 @@ func main() {
 		return
 	}
 	if len(os.Args) < 2 {
-		// 双击 mxfs.exe（或直接敲 mxfs）时：如果人在终端前面，就直接开 Studio；
+		// 双击 mdrive.exe（或直接敲 mdrive）时：如果人在终端前面，就直接开 Studio；
 		// 没人交互（脚本、管道、CI）就老老实实打印帮助，别挂在那儿等。
 		if interactive() {
-			fmt.Println("MergeXFS Studio 启动中……（帮助请看 mxfs help）")
+			fmt.Println("MergeDrive Studio 启动中……（帮助请看 mdrive help）")
 			if err := cmdUI(nil); err != nil {
 				fmt.Fprintf(os.Stderr, "错误: %v\n", err)
 				os.Exit(1)
@@ -100,7 +100,7 @@ func main() {
 	var err error
 	switch cmd {
 	case "version", "-v", "--version":
-		fmt.Println("mxfs", version)
+		fmt.Println("mdrive", version)
 		return
 	case "mkfs":
 		err = cmdMkfs(args)
@@ -274,7 +274,7 @@ func parseSize(s string) (int64, error) {
 	return b, nil
 }
 
-// splitArgs 把参数分成 flags 与位置参数，兼容 "mxfs mkfs img --size 64M" 写法。
+// splitArgs 把参数分成 flags 与位置参数，兼容 "mdrive mkfs img --size 64M" 写法。
 func splitArgs(args []string) (flags, pos []string) {
 	valueFlags := map[string]bool{
 		"--size": true, "--pass": true, "--replicas": true, "--label": true,
@@ -298,7 +298,7 @@ func splitArgs(args []string) (flags, pos []string) {
 func cmdMkfs(args []string) error {
 	fl := flag.NewFlagSet("mkfs", flag.ExitOnError)
 	size := fl.String("size", "64M", "镜像大小，如 64M / 2G")
-	pass := fl.String("pass", os.Getenv("MXFS_PASS"), "加密口令（留空则不加密）")
+	pass := fl.String("pass", os.Getenv("MDRIVE_PASS"), "加密口令（留空则不加密）")
 	noComp := fl.Bool("no-compress", false, "关闭透明压缩")
 	noDedup := fl.Bool("no-dedup", false, "关闭块级去重")
 	replicas := fl.Int("replicas", 1, "数据副本数（1 或 2，2 支持自愈）")
@@ -308,7 +308,7 @@ func cmdMkfs(args []string) error {
 	flags, pos := splitArgs(args)
 	fl.Parse(append(flags, pos...))
 	if fl.NArg() < 1 {
-		return fmt.Errorf("用法: mxfs mkfs <镜像> --size 64M")
+		return fmt.Errorf("用法: mdrive mkfs <镜像> --size 64M")
 	}
 	path := fl.Arg(0)
 	if *replicas != 1 && *replicas != 2 {
@@ -352,7 +352,7 @@ func cmdMkfs(args []string) error {
 		return err
 	}
 	sup := f.Super()
-	fmt.Printf("已创建 MergeXFS 卷: %s\n", path)
+	fmt.Printf("已创建 MergeDrive 卷: %s\n", path)
 	fmt.Printf("  大小     : %s (%d 块 × 4KiB)\n", humanBytes(int64(nblk)*disk.BlockSize), nblk)
 	fmt.Printf("  特性     : 压缩=%v 去重=%v 副本=%d 加密=%v 大小写敏感=%v\n", sup.Flags&fs.FlagCompress != 0,
 		sup.Flags&fs.FlagDedup != 0, *replicas, sup.Encrypted(), sup.Flags&fs.FlagCasefold == 0)
@@ -383,7 +383,7 @@ func withFSOpts(args []string, opt fs.OpenOptions, fn func(f *fs.FS, rest []stri
 		return fmt.Errorf("缺少镜像路径")
 	}
 	path := args[0]
-	pass := os.Getenv("MXFS_PASS")
+	pass := os.Getenv("MDRIVE_PASS")
 	ro := false
 	var rest []string
 	if opt.Passphrase != "" {
@@ -439,7 +439,7 @@ func metaMirrorText(on bool) string {
 func cmdInfo(f *fs.FS) error {
 	sup := f.Super()
 	total, used, free := f.Statfs()
-	fmt.Printf("MergeXFS 卷信息\n")
+	fmt.Printf("MergeDrive 卷信息\n")
 	fmt.Printf("  版本/代次 : v%d / gen %d\n", sup.Version, sup.Gen)
 	fmt.Printf("  崩溃防护  : 事务日志%s\n", map[bool]string{
 		true:  "（本次打开按日志补齐了一次未完成的提交）",
@@ -457,7 +457,7 @@ func cmdInfo(f *fs.FS) error {
 	if sup.Encrypted() {
 		fmt.Printf("  加密      : AES-256-GCM，口令派生 PBKDF2-HMAC-SHA256 迭代 %d 次；块 nonce = 块号+每块随机盐\n", sup.KDFIter)
 		if sup.Version < 2 {
-			fmt.Printf("              注意: 这是老格式卷，块盐可能还是 0（nonce 复用风险），建议跑 mxfs harden\n")
+			fmt.Printf("              注意: 这是老格式卷，块盐可能还是 0（nonce 复用风险），建议跑 mdrive harden\n")
 		}
 	}
 	if sup.Flags&fs.FlagCasefold != 0 {
@@ -636,7 +636,7 @@ func modeString(m uint32) string {
 
 func cmdStat(f *fs.FS, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("用法: mxfs stat <镜像> <路径>")
+		return fmt.Errorf("用法: mdrive stat <镜像> <路径>")
 	}
 	in, err := f.Stat(args[0])
 	if err != nil {
@@ -702,7 +702,7 @@ func cmdCat(f *fs.FS, args []string) error {
 		}
 	}
 	if len(rest) < 1 {
-		return fmt.Errorf("用法: mxfs cat <镜像> <路径> [--limit 10M] [--force]")
+		return fmt.Errorf("用法: mdrive cat <镜像> <路径> [--limit 10M] [--force]")
 	}
 	p := rest[0]
 	// 像 cat 一样跟随符号链接（最多 8 跳，防止环）
@@ -730,8 +730,8 @@ func cmdCat(f *fs.FS, args []string) error {
 	// 上亿字节往终端冲，多半不是本意：先说清楚有什么选择，别让人对着刷屏干等。
 	if limit < 0 && !force && in.Size > 1<<30 {
 		return fmt.Errorf("文件有 %s，cat 会把这么多字节全打到终端；\n"+
-			"  只想看开头: mxfs cat <镜像> %s --limit 1M\n"+
-			"  要完整取出: mxfs get <镜像> %s 本地文件\n"+
+			"  只想看开头: mdrive cat <镜像> %s --limit 1M\n"+
+			"  要完整取出: mdrive get <镜像> %s 本地文件\n"+
 			"  确实要全打: 加 --force", humanBytes(int64(in.Size)), rest[0], rest[0])
 	}
 	out := bufio.NewWriterSize(os.Stdout, 1<<20)
@@ -775,7 +775,7 @@ func cmdCat(f *fs.FS, args []string) error {
 
 func cmdPut(f *fs.FS, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs put <镜像> <本地文件> <目标路径>")
+		return fmt.Errorf("用法: mdrive put <镜像> <本地文件> <目标路径>")
 	}
 	local, target := args[0], args[1]
 	fh, err := os.Open(local)
@@ -814,7 +814,7 @@ func cmdGet(f *fs.FS, args []string) error {
 		rest = append(rest, a)
 	}
 	if len(rest) < 2 {
-		return fmt.Errorf("用法: mxfs get <镜像> <路径> <本地文件> [--dense]")
+		return fmt.Errorf("用法: mdrive get <镜像> <路径> <本地文件> [--dense]")
 	}
 	src := rest[0]
 	in, err := f.Stat(src)
@@ -822,11 +822,11 @@ func cmdGet(f *fs.FS, args []string) error {
 		return err
 	}
 	if in.IsDir() {
-		return fmt.Errorf("%s 是目录，导出目录请用 mxfs export", src)
+		return fmt.Errorf("%s 是目录，导出目录请用 mdrive export", src)
 	}
 	if in.IsSymlink() {
 		t, _ := f.Readlink(src)
-		return fmt.Errorf("%s 是符号链接（指向 %s）；要取内容请给实际路径，或先 mxfs cat <镜像> %s", src, t, src)
+		return fmt.Errorf("%s 是符号链接（指向 %s）；要取内容请给实际路径，或先 mdrive cat <镜像> %s", src, t, src)
 	}
 	out, err := os.OpenFile(rest[1], os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
@@ -873,7 +873,7 @@ func cmdMkdir(f *fs.FS, args []string) error {
 		}
 	}
 	if len(rest) < 1 {
-		return fmt.Errorf("用法: mxfs mkdir <镜像> <路径> [-p]")
+		return fmt.Errorf("用法: mdrive mkdir <镜像> <路径> [-p]")
 	}
 	if p {
 		return f.MkdirAll(rest[0], 0o755)
@@ -892,7 +892,7 @@ func cmdRm(f *fs.FS, args []string) error {
 		}
 	}
 	if len(rest) < 1 {
-		return fmt.Errorf("用法: mxfs rm <镜像> <路径> [-r]")
+		return fmt.Errorf("用法: mdrive rm <镜像> <路径> [-r]")
 	}
 	if p := cleanRoot(rest[0]); p == "/" {
 		return fmt.Errorf("拒绝删除根目录")
@@ -944,7 +944,7 @@ func cmdCp(f *fs.FS, args []string) error {
 		pos = append(pos, a)
 	}
 	if len(pos) < 2 {
-		return fmt.Errorf("用法: mxfs cp <镜像> <源> <目标> [-r]")
+		return fmt.Errorf("用法: mdrive cp <镜像> <源> <目标> [-r]")
 	}
 	start := time.Now()
 	if err := f.Copy(pos[0], pos[1], recursive); err != nil {
@@ -956,14 +956,14 @@ func cmdCp(f *fs.FS, args []string) error {
 
 func cmdMv(f *fs.FS, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs mv <镜像> <旧> <新>")
+		return fmt.Errorf("用法: mdrive mv <镜像> <旧> <新>")
 	}
 	return f.Rename(args[0], args[1])
 }
 
 func cmdTruncate(f *fs.FS, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs truncate <镜像> <路径> <新大小>")
+		return fmt.Errorf("用法: mdrive truncate <镜像> <路径> <新大小>")
 	}
 	size, err := parseByteSize(args[1])
 	if err != nil {
@@ -990,7 +990,7 @@ func cmdTruncate(f *fs.FS, args []string) error {
 
 func cmdChmod(f *fs.FS, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs chmod <镜像> <路径> <八进制>")
+		return fmt.Errorf("用法: mdrive chmod <镜像> <路径> <八进制>")
 	}
 	v, err := strconv.ParseUint(args[1], 8, 32)
 	if err != nil {
@@ -1001,14 +1001,14 @@ func cmdChmod(f *fs.FS, args []string) error {
 
 func cmdLink(f *fs.FS, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs link <镜像> <已存在> <新路径>")
+		return fmt.Errorf("用法: mdrive link <镜像> <已存在> <新路径>")
 	}
 	return f.Link(args[0], args[1])
 }
 
 func cmdSymlink(f *fs.FS, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs symlink <镜像> <目标> <链接>")
+		return fmt.Errorf("用法: mdrive symlink <镜像> <目标> <链接>")
 	}
 	return f.Symlink(args[0], args[1])
 }
@@ -1025,7 +1025,7 @@ func cmdXattrSet(f *fs.FS, args []string) error {
 		rest = append(rest, args[i])
 	}
 	if len(rest) < 2 || (from == "" && len(rest) < 3) {
-		return fmt.Errorf("用法: mxfs xattr-set <镜像> <路径> <名> <值>（大属性用 --from <本地文件>）")
+		return fmt.Errorf("用法: mdrive xattr-set <镜像> <路径> <名> <值>（大属性用 --from <本地文件>）")
 	}
 	if from == "" {
 		return f.SetXattr(rest[0], rest[1], []byte(rest[2]))
@@ -1043,7 +1043,7 @@ func cmdXattrSet(f *fs.FS, args []string) error {
 
 func cmdXattrGet(f *fs.FS, args []string) error {
 	if len(args) < 2 {
-		return fmt.Errorf("用法: mxfs xattr-get <镜像> <路径> <名> [--to 本地文件]")
+		return fmt.Errorf("用法: mdrive xattr-get <镜像> <路径> <名> [--to 本地文件]")
 	}
 	to := ""
 	for i := 2; i < len(args); i++ {
@@ -1086,7 +1086,7 @@ func cmdXattrGet(f *fs.FS, args []string) error {
 
 func cmdExtents(f *fs.FS, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("用法: mxfs extents <镜像> <路径> [--all]")
+		return fmt.Errorf("用法: mdrive extents <镜像> <路径> [--all]")
 	}
 	all := false
 	var rest []string
@@ -1141,7 +1141,7 @@ func cmdExtents(f *fs.FS, args []string) error {
 func cmdDf(f *fs.FS, args []string) error {
 	total, used, free := f.Statfs()
 	fmt.Printf("%-14s %12s %12s %12s %6s\n", "设备", "总容量", "已用", "可用", "使用率")
-	fmt.Printf("%-14s %12s %12s %12s %5.1f%%\n", "mergexfs",
+	fmt.Printf("%-14s %12s %12s %12s %5.1f%%\n", "mergedrive",
 		humanBytes(int64(total)*disk.BlockSize), humanBytes(int64(used)*disk.BlockSize),
 		humanBytes(int64(free)*disk.BlockSize), 100*float64(used)/float64(total))
 	if f.Super().Flags&fs.FlagCasefold != 0 {
@@ -1161,7 +1161,7 @@ func cmdFsck(f *fs.FS, args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("MergeXFS 体检报告 (gen %d)\n", rep.Gen)
+	fmt.Printf("MergeDrive 体检报告 (gen %d)\n", rep.Gen)
 	fmt.Printf("  树高 %d，键 %d 个：inode %d（目录 %d，符号链接 %d），extent %d，数据块校验 %d，扩展属性块 %d，快照 %d\n",
 		rep.Depth, rep.Keys, rep.Inodes, rep.Dirs, rep.Symlinks, rep.Extents, rep.DataBlocks, rep.XattrChunks, rep.Snapshots)
 	if rep.MetaMirrors > 0 {
@@ -1211,7 +1211,7 @@ func cmdGc(f *fs.FS, args []string) error {
 
 func cmdSnap(f *fs.FS, args []string) error {
 	if len(args) < 1 {
-		return fmt.Errorf("用法: mxfs snap <镜像> create|list|rm|rollback")
+		return fmt.Errorf("用法: mdrive snap <镜像> create|list|rm|rollback")
 	}
 	switch args[0] {
 	case "create":
@@ -1241,13 +1241,13 @@ func cmdSnap(f *fs.FS, args []string) error {
 		return nil
 	case "rm":
 		if len(args) < 2 {
-			return fmt.Errorf("用法: mxfs snap rm <id>")
+			return fmt.Errorf("用法: mdrive snap rm <id>")
 		}
 		id, _ := strconv.ParseUint(args[1], 10, 64)
 		return f.DeleteSnapshot(id)
 	case "rollback":
 		if len(args) < 2 {
-			return fmt.Errorf("用法: mxfs snap rollback <id>")
+			return fmt.Errorf("用法: mdrive snap rollback <id>")
 		}
 		id, _ := strconv.ParseUint(args[1], 10, 64)
 		if err := f.Rollback(id); err != nil {
@@ -1261,11 +1261,11 @@ func cmdSnap(f *fs.FS, args []string) error {
 
 func cmdRekey(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("用法: mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]")
+		return fmt.Errorf("用法: mdrive rekey <镜像> --new-pass 新口令 [--pass 旧口令]")
 	}
 	path := args[0]
-	pass := os.Getenv("MXFS_PASS")
-	newPass := os.Getenv("MXFS_NEW_PASS")
+	pass := os.Getenv("MDRIVE_PASS")
+	newPass := os.Getenv("MDRIVE_NEW_PASS")
 	// 和 withFS 一样手动扫：Go 的 flag 包一碰到位置参数就停，
 	// "--new-pass" 写在镜像后面会被静默忽略，用户只看到"缺少 --new-pass"。
 	for i := 1; i < len(args); i++ {
@@ -1288,7 +1288,7 @@ func cmdRekey(args []string) error {
 		case strings.HasPrefix(a, "--new-pass=") || strings.HasPrefix(a, "-new-pass="):
 			newPass = a[strings.Index(a, "=")+1:]
 		default:
-			return fmt.Errorf("用法: mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]（多余的参数: %s）", a)
+			return fmt.Errorf("用法: mdrive rekey <镜像> --new-pass 新口令 [--pass 旧口令]（多余的参数: %s）", a)
 		}
 	}
 	if newPass == "" {
@@ -1322,11 +1322,11 @@ func cmdRekey(args []string) error {
 
 func cmdGrow(args []string) error {
 	fl := flag.NewFlagSet("grow", flag.ContinueOnError)
-	pass := fl.String("pass", os.Getenv("MXFS_PASS"), "")
+	pass := fl.String("pass", os.Getenv("MDRIVE_PASS"), "")
 	fl.Parse(args)
 	rest := fl.Args()
 	if len(rest) < 2 {
-		return fmt.Errorf("用法: mxfs grow <镜像> <新大小>")
+		return fmt.Errorf("用法: mdrive grow <镜像> <新大小>")
 	}
 	path := rest[0]
 	bytes, err := parseSize(rest[1])
@@ -1396,7 +1396,7 @@ func cmdExport(f *fs.FS, args []string) error {
 	portability := portable || defaultCaseInsensitive()
 	caseInsensitive := portable || defaultCaseInsensitive()
 	if len(rest) < 1 {
-		return fmt.Errorf("用法: mxfs export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]")
+		return fmt.Errorf("用法: mdrive export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]")
 	}
 	dst := rest[0]
 	junk := 0
@@ -1585,7 +1585,7 @@ func cmdImport(f *fs.FS, args []string) error {
 		rest = append(rest, a)
 	}
 	if len(rest) < 2 {
-		return fmt.Errorf("用法: mxfs import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]")
+		return fmt.Errorf("用法: mdrive import <镜像> <本地目录> <目标路径> [--keep-junk] [--xattrs] [--times]")
 	}
 	src, dst := rest[0], rest[1]
 	if st, err := os.Stat(src); err != nil {
@@ -1594,7 +1594,7 @@ func cmdImport(f *fs.FS, args []string) error {
 		}
 		return fmt.Errorf("读取源目录 %s: %w", src, err)
 	} else if !st.IsDir() {
-		return fmt.Errorf("%s 不是目录（导入单个文件请用 mxfs put）", src)
+		return fmt.Errorf("%s 不是目录（导入单个文件请用 mdrive put）", src)
 	}
 	count, bytesTotal, junk := 0, int64(0), 0
 	// 硬链接映射：同一个 (dev, ino) 第二次出现时建链接，而不是再存一份内容。

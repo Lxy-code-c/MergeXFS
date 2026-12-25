@@ -6,7 +6,7 @@ import (
 	"bytes"
 	"io"
 
-	pure "mergexfs.local/lzgo"
+	pure "mergedrive.local/lzgo"
 )
 
 // maxDecodedBytes 是单块解压输出的上限：有上限才不会被"解压炸弹"拖死内存。

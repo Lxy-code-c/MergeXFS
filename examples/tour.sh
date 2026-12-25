@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# MergeXFS 五分钟体验：从建卷到快照回滚、去重、自愈、导出，每一步都打印真实结果。
+# MergeDrive 五分钟体验：从建卷到快照回滚、去重、自愈、导出，每一步都打印真实结果。
 # 用法：./examples/tour.sh            （需要先 make build）
 set -euo pipefail
 cd "$(dirname "$0")/.."
-MXFS=${MXFS:-./mxfs}
-[ -x "$MXFS" ] || { echo "先执行 make build"; exit 1; }
-MXFS=$(cd "$(dirname "$MXFS")" && pwd)/$(basename "$MXFS")
+MDRIVE=${MDRIVE:-./mdrive}
+[ -x "$MDRIVE" ] || { echo "先执行 make build"; exit 1; }
+MDRIVE=$(cd "$(dirname "$MDRIVE")" && pwd)/$(basename "$MDRIVE")
 
 step() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 note() { printf '   \033[2m%s\033[0m\n' "$1"; }
-M() { "$MXFS" "$@"; }
+M() { "$MDRIVE" "$@"; }
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -20,7 +20,7 @@ M mkfs demo.mxfs --size 64M --label 体验卷
 note "整卷就是一个文件，拷走它就是拷走整个文件系统。"
 
 step "2. 写入三种典型数据"
-python3 -c "print('MergeXFS 是一份格式、处处可读的文件系统。'*400, end='')" > notes.txt
+python3 -c "print('MergeDrive 是一份格式、处处可读的文件系统。'*400, end='')" > notes.txt
 head -c 2M /dev/urandom > blob.bin
 M mkdir demo.mxfs /docs
 M put demo.mxfs notes.txt /docs/notes.txt | sed 's/^/   /'
@@ -71,7 +71,7 @@ if M cat vault.mxfs /secret.txt --pass 错误的口令2026 >/dev/null 2>&1; then
 else
   echo "   错误口令：被拒绝"
 fi
-if grep -q "MergeXFS 是一份格式" vault.mxfs 2>/dev/null; then
+if grep -q "MergeDrive 是一份格式" vault.mxfs 2>/dev/null; then
   echo "   镜像里出现了明文（不应该）"
 else
   echo "   镜像里搜不到明文"

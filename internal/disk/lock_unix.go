@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// lockFile 给镜像加排他建议锁：两个 mxfs 进程同时写同一个镜像会互相覆盖，
+// lockFile 给镜像加排他建议锁：两个 mdrive 进程同时写同一个镜像会互相覆盖，
 // 这一层保证同一时刻只有一个进程能持有它。等待最多 5 秒再报错。
 func lockFile(f *os.File) error {
 	deadline := time.Now().Add(5 * time.Second)

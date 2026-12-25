@@ -9,7 +9,7 @@ import (
 	"hash/crc32"
 	"time"
 
-	"mergexfs/internal/disk"
+	"mergedrive/internal/disk"
 )
 
 // 超级块常量
@@ -31,7 +31,7 @@ var (
 	ErrIsSymlink = errors.New("是符号链接")
 	ErrNotEmpty  = errors.New("目录非空")
 	ErrTooBig    = errors.New("文件太大，无法定格读取")
-	ErrNoSpace   = errors.New("空间不足（写时复制留下的旧节点要回收才有空间；已试过自动回收还不成，可用 mxfs gc <镜像>，或 mxfs grow 扩容）")
+	ErrNoSpace   = errors.New("空间不足（写时复制留下的旧节点要回收才有空间；已试过自动回收还不成，可用 mdrive gc <镜像>，或 mdrive grow 扩容）")
 	ErrInvalid   = errors.New("参数无效")
 	ErrCorrupt   = errors.New("文件系统损坏")
 	ErrReadOnly  = errors.New("只读")

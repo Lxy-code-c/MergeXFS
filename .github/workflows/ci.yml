@@ -24,9 +24,9 @@ jobs:
         run: go test ./... -count=1
       - name: 构建（含 FUSE 标签）
         run: |
-          go build -o mxfs ./cmd/mxfs
-          go build -tags fuse -o mxfs-fuse ./cmd/mxfs
+          go build -o mdrive ./cmd/mdrive
+          go build -tags fuse -o mdrive-fuse ./cmd/mdrive
       - name: 端到端演练
         run: ./tests/e2e.sh
-      - name: 行为审计（95 项异常路径）
+      - name: 行为审计（106 项异常路径）
         run: python3 tests/audit.py

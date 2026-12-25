@@ -1,16 +1,16 @@
-# 读 Mac 的 APFS 盘：`mxfs apfs`
+# 读 Mac 的 APFS 盘：`mdrive apfs`
 
 把 Mac 的备份盘、Time Machine 盘、磁盘镜像直接读出来，**只读，一个字节都不写回**。
 这条能力来自作者自己的 [apfslens](https://github.com/Lxy-code-c/apfslens)（MIT），
-现在并进了 MergeXFS，所以 `mxfs` 一个二进制既能造/读自己的卷，也能读 Mac 的盘。
+现在并进了 MergeDrive，所以 `mdrive` 一个二进制既能造/读自己的卷，也能读 Mac 的盘。
 
 ```bash
-mxfs apfs info   disk.dmg              # 这块盘/镜像里有什么卷
-mxfs apfs ls     disk.dmg /Users -l    # 列目录（-l 带大小与时间）
-mxfs apfs cat    disk.dmg /Users/me/notes.txt
-mxfs apfs extract disk.dmg /Users/me --to D:\mac导出      # 导到本地
-mxfs apfs import  disk.dmg /Users/me  my.mxfs /frommac    # 直接灌进 MergeXFS 卷
-mxfs apfs snaps  disk.dmg              # 这个卷的快照
+mdrive apfs info   disk.dmg              # 这块盘/镜像里有什么卷
+mdrive apfs ls     disk.dmg /Users -l    # 列目录（-l 带大小与时间）
+mdrive apfs cat    disk.dmg /Users/me/notes.txt
+mdrive apfs extract disk.dmg /Users/me --to D:\mac导出      # 导到本地
+mdrive apfs import  disk.dmg /Users/me  my.mxfs /frommac    # 直接灌进 MergeDrive 卷
+mdrive apfs snaps  disk.dmg              # 这个卷的快照
 ```
 
 | 开关 | 说明 |
@@ -48,16 +48,16 @@ mxfs apfs snaps  disk.dmg              # 这个卷的快照
 
 - 底盘以 `os.Open` 打开，持有的是只读文件描述符；
 - 整个解析层只有 `ReadAt`，没有任何 `WriteAt` 路径；
-- `import` 写的是 MergeXFS 卷，**不是**被打开的 APFS 盘；
+- `import` 写的是 MergeDrive 卷，**不是**被打开的 APFS 盘；
 - `--pass` 错的加密盘只会解密失败，不会污染原盘。
 
-## 和 `mxfs import` 的区别
+## 和 `mdrive import` 的区别
 
 | 命令 | 方向 | 用途 |
 |---|---|---|
-| `mxfs apfs extract` | APFS → 本地目录 | 只是想拿出几个文件看看 |
-| `mxfs apfs import` | APFS → MergeXFS 卷 | 想把 Mac 的资料整棵搬进自己的卷 |
-| `mxfs import` | 本地目录 → MergeXFS 卷 | 已经从别处拿到文件了 |
+| `mdrive apfs extract` | APFS → 本地目录 | 只是想拿出几个文件看看 |
+| `mdrive apfs import` | APFS → MergeDrive 卷 | 想把 Mac 的资料整棵搬进自己的卷 |
+| `mdrive import` | 本地目录 → MergeDrive 卷 | 已经从别处拿到文件了 |
 
 `apfs import` 是边读边写（管道），不会把整个目录树读进内存；单个文件读失败只跳过它并在 stderr 报出来，不会让整次导入失败。
 

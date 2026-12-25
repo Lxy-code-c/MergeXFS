@@ -6,8 +6,8 @@ import (
 	"io"
 	"sort"
 
-	"mergexfs/internal/btree"
-	"mergexfs/internal/disk"
+	"mergedrive/internal/btree"
+	"mergedrive/internal/disk"
 )
 
 // SnapReader 是"打开即定格"的文件读取器：文件大小和块映射在打开的一瞬间拍下来，

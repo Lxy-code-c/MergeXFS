@@ -5,7 +5,7 @@
 ## 本地流程
 
 ```bash
-make build      # 编出 ./mxfs
+make build      # 编出 ./mdrive
 make test       # 单元测试（约 3 秒）
 make e2e        # 命令行端到端演练（10 步，会打印真实数据）
 make check      # 上面三件事 + gofmt + go vet，提交前跑这个
@@ -25,8 +25,8 @@ make fuse       # 带 FUSE 挂载的版本（需要 fuse3 / macFUSE）
 - [ ] 动了目录/复制/删除语义时，`make stress SEED=你改的种子 STEPS=200` 全绿（收尾会把整卷导出逐字节比对）
 - [ ] 新增能力有测试；修 bug 先写能复现的测试，再修
 - [ ] 改了磁盘格式 → 同步 `docs/FORMAT.md`，并考虑老镜像怎么办（`version` 只增不改）
-- [ ] 改了命令行 → 同步 `docs/CLI.md` 和 `cmd/mxfs/main.go` 里的 usage 文本
-- [ ] 有性能改动 → 附 `mxfs bench` 前后数字，说明测试环境
+- [ ] 改了命令行 → 同步 `docs/CLI.md` 和 `cmd/mdrive/main.go` 里的 usage 文本
+- [ ] 有性能改动 → 附 `mdrive bench` 前后数字，说明测试环境
 
 ## 代码地图
 
@@ -35,14 +35,14 @@ make fuse       # 带 FUSE 挂载的版本（需要 fuse3 / macFUSE）
 | `internal/disk` | 4 KiB 块、CRC32C、AES-256-GCM 密封、PBKDF2、镜像文件锁 |
 | `internal/btree` | CoW B+ 树：定长键、虚拟块号、分裂/合并/分隔键维护 |
 | `internal/fs` | 文件语义：inode、目录、extent、压缩、去重、快照、GC、fsck |
-| `cmd/mxfs` | 命令行；`mount_fuse.go` / `mount_nofuse.go` 是两种构建 |
+| `cmd/mdrive` | 命令行；`mount_fuse.go` / `mount_nofuse.go` 是两种构建 |
 | `tests` `scripts` `examples` | 端到端演练、基准、交叉编译、体验脚本 |
 
 ## 报 bug 请带上
 
-- `mxfs version` 输出、操作系统与架构
+- `mdrive version` 输出、操作系统与架构
 - 复现命令序列（越短越好）
-- 如果能复现：`mxfs fsck <镜像>` 的完整输出
+- 如果能复现：`mdrive fsck <镜像>` 的完整输出
 - 涉及镜像体积/镜像本身时，优先用 `--size 8M` 的小镜像复现，避免上传大文件
 
 ## 提交信息

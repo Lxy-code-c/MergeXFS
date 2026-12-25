@@ -1,14 +1,14 @@
 package main
 
-// APFS 只读访问：把本机 Mac 备份盘/镜像里的东西读出来，或者整卷导进 MergeXFS。
+// APFS 只读访问：把本机 Mac 备份盘/镜像里的东西读出来，或者整卷导进 MergeDrive。
 //
-//	mxfs apfs info   <dmg|img|设备>
-//	mxfs apfs vols   <dmg|img|设备>
-//	mxfs apfs ls     <dmg|img|设备> [目录] [--vol N] [-l] [--all]
-//	mxfs apfs cat    <dmg|img|设备> <文件> [--vol N]
-//	mxfs apfs extract <dmg|img|设备> <APFS 路径> --to <本地目录> [--vol N]
-//	mxfs apfs import <dmg|img|设备> <APFS 路径> <mxfs 镜像> <目标目录> [--vol N]
-//	mxfs apfs snaps  <dmg|img|设备> [--vol N]
+//	mdrive apfs info   <dmg|img|设备>
+//	mdrive apfs vols   <dmg|img|设备>
+//	mdrive apfs ls     <dmg|img|设备> [目录] [--vol N] [-l] [--all]
+//	mdrive apfs cat    <dmg|img|设备> <文件> [--vol N]
+//	mdrive apfs extract <dmg|img|设备> <APFS 路径> --to <本地目录> [--vol N]
+//	mdrive apfs import <dmg|img|设备> <APFS 路径> <mdrive 镜像> <目标目录> [--vol N]
+//	mdrive apfs snaps  <dmg|img|设备> [--vol N]
 //
 // 全程只读：被打开的盘一个字节都不会被改。
 
@@ -24,8 +24,8 @@ import (
 	"strings"
 	"time"
 
-	"mergexfs/internal/apfs"
-	"mergexfs/internal/fs"
+	"mergedrive/internal/apfs"
+	"mergedrive/internal/fs"
 )
 
 type apfsOpts struct {
@@ -38,7 +38,7 @@ type apfsOpts struct {
 }
 
 // apfsParse 手写参数解析：标准库 flag 遇到第一个位置参数就停止，
-// 而 `mxfs apfs ls 盘.dmg /dir -l` 这种写法后面还带着开关，用 flag 会把 -l 当成路径。
+// 而 `mdrive apfs ls 盘.dmg /dir -l` 这种写法后面还带着开关，用 flag 会把 -l 当成路径。
 func apfsParse(a []string) (apfsOpts, error) {
 	var o apfsOpts
 	for i := 0; i < len(a); i++ {
@@ -99,7 +99,7 @@ func apfsOpen(p, pass string) (*apfs.Container, error) {
 
 func cmdAPFS(a []string) error {
 	if len(a) == 0 {
-		return errors.New("用法: mxfs apfs {info|vols|ls|cat|extract|import|snaps} <盘/镜像> …")
+		return errors.New("用法: mdrive apfs {info|vols|ls|cat|extract|import|snaps} <盘/镜像> …")
 	}
 	sub := a[0]
 	opt, perr := apfsParse(a[1:])
@@ -110,7 +110,7 @@ func cmdAPFS(a []string) error {
 	switch sub {
 	case "info", "vols":
 		if len(rest) < 1 {
-			return errors.New("用法: mxfs apfs info <盘/镜像>")
+			return errors.New("用法: mdrive apfs info <盘/镜像>")
 		}
 		ct, err := apfsOpen(rest[0], *pass)
 		if err != nil {
@@ -144,7 +144,7 @@ func cmdAPFS(a []string) error {
 
 	case "ls":
 		if len(rest) < 1 {
-			return errors.New("用法: mxfs apfs ls <盘/镜像> [目录]")
+			return errors.New("用法: mdrive apfs ls <盘/镜像> [目录]")
 		}
 		dir := "/"
 		if len(rest) > 1 {
@@ -197,7 +197,7 @@ func cmdAPFS(a []string) error {
 
 	case "cat":
 		if len(rest) < 2 {
-			return errors.New("用法: mxfs apfs cat <盘/镜像> <APFS 文件>")
+			return errors.New("用法: mdrive apfs cat <盘/镜像> <APFS 文件>")
 		}
 		ct, err := apfsOpen(rest[0], *pass)
 		if err != nil {
@@ -209,7 +209,7 @@ func cmdAPFS(a []string) error {
 
 	case "extract":
 		if len(rest) < 2 {
-			return errors.New("用法: mxfs apfs extract <盘/镜像> <APFS 路径> --to <本地目录>")
+			return errors.New("用法: mdrive apfs extract <盘/镜像> <APFS 路径> --to <本地目录>")
 		}
 		st := opt.to
 		if st == "" {
@@ -235,16 +235,16 @@ func cmdAPFS(a []string) error {
 
 	case "import":
 		if len(rest) < 4 {
-			return errors.New("用法: mxfs apfs import <盘/镜像> <APFS 路径> <mxfs 镜像> <目标目录> [--vol N] [--pass 口令]")
+			return errors.New("用法: mdrive apfs import <盘/镜像> <APFS 路径> <mdrive 镜像> <目标目录> [--vol N] [--pass 口令]")
 		}
-		// 第二个 --pass 是 mxfs 镜像的口令，单独从环境变量/全局参数里取，避免和 dmg 口令混
+		// 第二个 --pass 是 mdrive 镜像的口令，单独从环境变量/全局参数里取，避免和 dmg 口令混
 		ct, err := apfsOpen(rest[0], *pass)
 		if err != nil {
 			return err
 		}
 		defer ct.Close()
 		mxArgs := []string{rest[2]}
-		if p := os.Getenv("MXFS_PASS"); p != "" {
+		if p := os.Getenv("MDRIVE_PASS"); p != "" {
 			_ = p // withFSOpts 自己会读环境变量
 		}
 		return withFSOpts(mxArgs, fs.OpenOptions{}, func(f *fs.FS, _ []string) error {
@@ -260,7 +260,7 @@ func cmdAPFS(a []string) error {
 
 	case "snaps":
 		if len(rest) < 1 {
-			return errors.New("用法: mxfs apfs snaps <盘/镜像>")
+			return errors.New("用法: mdrive apfs snaps <盘/镜像>")
 		}
 		ct, err := apfsOpen(rest[0], *pass)
 		if err != nil {
@@ -364,7 +364,7 @@ func apfsExport(ct *apfs.Container, vol int, src, dst string, depth int) (int64,
 	return total, files, nil
 }
 
-// apfsImportTo 把 APFS 里的一棵树写进 MergeXFS 卷的 dst 目录。
+// apfsImportTo 把 APFS 里的一棵树写进 MergeDrive 卷的 dst 目录。
 func apfsImportTo(ct *apfs.Container, vol int, src string, f *fs.FS, dst string, depth int) (int64, int, error) {
 	if depth > 64 {
 		return 0, 0, errors.New("目录太深（超过 64 层），已停止")

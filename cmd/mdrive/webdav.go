@@ -20,7 +20,7 @@ import (
 	"syscall"
 	"time"
 
-	mxfs "mergexfs/internal/fs"
+	"mergedrive/internal/fs"
 )
 
 // webdav 把卷挂成一个 HTTP 目录：Windows 资源管理器、macOS Finder、rclone、
@@ -33,10 +33,10 @@ const davNS = `xmlns:D="DAV:"`
 
 func cmdWebDAV(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("用法: mxfs webdav <镜像> [--addr 127.0.0.1:8080] [--user 用户 --http-pass 口令] [--ro] [--allow-anonymous]")
+		return fmt.Errorf("用法: mdrive webdav <镜像> [--addr 127.0.0.1:8080] [--user 用户 --http-pass 口令] [--ro] [--allow-anonymous]")
 	}
 	img := args[0]
-	pass := os.Getenv("MXFS_PASS")
+	pass := os.Getenv("MDRIVE_PASS")
 	addr := "127.0.0.1:8080"
 	var user, httpPass string
 	ro := false
@@ -81,7 +81,7 @@ func cmdWebDAV(args []string) error {
 	if err != nil {
 		return fmt.Errorf("打开镜像 %s: %w", img, err)
 	}
-	v, err := mxfs.Open(dev, mxfs.OpenOptions{Passphrase: pass, ReadOnly: ro})
+	v, err := fs.Open(dev, fs.OpenOptions{Passphrase: pass, ReadOnly: ro})
 	if err != nil {
 		dev.Close()
 		return err
@@ -94,7 +94,7 @@ func cmdWebDAV(args []string) error {
 		return fmt.Errorf("监听 %s 失败: %w", addr, err)
 	}
 	hs := &http.Server{Handler: srv, ReadHeaderTimeout: 15 * time.Second}
-	fmt.Printf("MergeXFS WebDAV 已就绪: http://%s/\n", ln.Addr())
+	fmt.Printf("MergeDrive WebDAV 已就绪: http://%s/\n", ln.Addr())
 	if user != "" {
 		fmt.Printf("认证: 基本认证（用户 %s）\n", user)
 	} else {
@@ -136,7 +136,7 @@ func listenLocalOnly(addr string) bool {
 }
 
 type davServer struct {
-	vfs  *mxfs.FS
+	vfs  *fs.FS
 	ro   bool
 	user string
 	pass string
@@ -249,7 +249,7 @@ func (s *davServer) auth(w http.ResponseWriter, r *http.Request) bool {
 	if ok && subtleEq(u, s.user) && subtleEq(p, s.pass) {
 		return true
 	}
-	w.Header().Set("WWW-Authenticate", `Basic realm="MergeXFS"`)
+	w.Header().Set("WWW-Authenticate", `Basic realm="MergeDrive"`)
 	http.Error(w, "需要认证", http.StatusUnauthorized)
 	return false
 }
@@ -301,17 +301,17 @@ func statusOf(err error) int {
 	switch {
 	case strings.Contains(err.Error(), "符号链接跳转次数过多"):
 		return 508 // Loop Detected：镜像里的链接成环，别报成 500
-	case errors.Is(err, mxfs.ErrNotFound):
+	case errors.Is(err, fs.ErrNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, mxfs.ErrExists):
+	case errors.Is(err, fs.ErrExists):
 		return http.StatusMethodNotAllowed // WebDAV 规范：目标已存在时 MKCOL 返回 405
-	case errors.Is(err, mxfs.ErrNotDir), errors.Is(err, mxfs.ErrIsDir), errors.Is(err, mxfs.ErrNotEmpty):
+	case errors.Is(err, fs.ErrNotDir), errors.Is(err, fs.ErrIsDir), errors.Is(err, fs.ErrNotEmpty):
 		return http.StatusConflict
-	case errors.Is(err, mxfs.ErrNoSpace):
+	case errors.Is(err, fs.ErrNoSpace):
 		return http.StatusInsufficientStorage
-	case errors.Is(err, mxfs.ErrReadOnly):
+	case errors.Is(err, fs.ErrReadOnly):
 		return http.StatusForbidden
-	case errors.Is(err, mxfs.ErrInvalid), errors.Is(err, mxfs.ErrIsSymlink):
+	case errors.Is(err, fs.ErrInvalid), errors.Is(err, fs.ErrIsSymlink):
 		return http.StatusBadRequest
 	default:
 		return http.StatusInternalServerError
@@ -354,11 +354,11 @@ func xmlEscape(s string) string {
 	return b.String()
 }
 
-func etagOf(in *mxfs.Inode) string {
+func etagOf(in *fs.Inode) string {
 	return fmt.Sprintf(`"%x-%x-%x"`, in.Ino, in.Size, in.Mtime)
 }
 
-func (s *davServer) responseXML(p string, in *mxfs.Inode, href string) string {
+func (s *davServer) responseXML(p string, in *fs.Inode, href string) string {
 	var b strings.Builder
 	b.WriteString("<D:response><D:href>")
 	b.WriteString(xmlEscape(href))
@@ -370,13 +370,13 @@ func (s *davServer) responseXML(p string, in *mxfs.Inode, href string) string {
 	b.WriteString("<D:displayname>" + xmlEscape(name) + "</D:displayname>")
 	b.WriteString("<D:getlastmodified>" + time.Unix(0, in.Mtime).UTC().Format(http.TimeFormat) + "</D:getlastmodified>")
 	b.WriteString("<D:getetag>" + etagOf(in) + "</D:getetag>")
-	if in.Type() == mxfs.TypeDir {
+	if in.Type() == fs.TypeDir {
 		b.WriteString("<D:resourcetype><D:collection/></D:resourcetype>")
 		b.WriteString("<D:getcontenttype>httpd/unix-directory</D:getcontenttype>")
 	} else {
 		b.WriteString("<D:resourcetype/>")
 		b.WriteString(fmt.Sprintf("<D:getcontentlength>%d</D:getcontentlength>", in.Size))
-		if in.Type() == mxfs.TypeSymlink {
+		if in.Type() == fs.TypeSymlink {
 			b.WriteString("<D:getcontenttype>application/octet-stream</D:getcontenttype>")
 		} else {
 			b.WriteString("<D:getcontenttype>" + contentTypeOf(p) + "</D:getcontenttype>")
@@ -403,14 +403,14 @@ func (s *davServer) propfind(w http.ResponseWriter, r *http.Request, p string) {
 		base = "/"
 	}
 	href := base
-	if in.Type() == mxfs.TypeDir && !strings.HasSuffix(href, "/") {
+	if in.Type() == fs.TypeDir && !strings.HasSuffix(href, "/") {
 		href += "/" // 目录 href 必须带尾斜杠，Explorer/Finder 靠这个判断类型
 	}
 	var b strings.Builder
 	b.WriteString(xml.Header)
 	b.WriteString(`<D:multistatus xmlns:D="DAV:">`)
 	b.WriteString(s.responseXML(p, in, href))
-	if in.Type() == mxfs.TypeDir && depth != "0" {
+	if in.Type() == fs.TypeDir && depth != "0" {
 		// Depth: infinity 也支持（有些客户端一次要整棵树），但封顶 20000 条：
 		// 否则一个几十万文件的卷被 PROPFIND 一次就够服务器缓半天。
 		limit := 20000
@@ -433,12 +433,12 @@ func (s *davServer) propfind(w http.ResponseWriter, r *http.Request, p string) {
 					continue // 列目录期间被删掉的项跳过，别让整次 PROPFIND 失败
 				}
 				ch := hrefBase + "/" + urlEscape(e.Name)
-				if cin.Type() == mxfs.TypeDir {
+				if cin.Type() == fs.TypeDir {
 					ch += "/"
 				}
 				b.WriteString(s.responseXML(cp, cin, ch))
 				limit--
-				if cin.Type() == mxfs.TypeDir && depth == "infinity" {
+				if cin.Type() == fs.TypeDir && depth == "infinity" {
 					walk(cp, strings.TrimSuffix(ch, "/"), level+1)
 				}
 			}
@@ -487,14 +487,14 @@ func urlEscape(name string) string {
 // ---- GET / PUT ----
 
 // followSymlink 解开符号链接（最多 8 跳，防环）。目标不存在时报 404 而不是 500。
-func (s *davServer) followSymlink(p string) (string, *mxfs.Inode, error) {
+func (s *davServer) followSymlink(p string) (string, *fs.Inode, error) {
 	cur := p
 	for i := 0; i < 8; i++ {
 		in, err := s.vfs.Stat(cur)
 		if err != nil {
 			return cur, nil, err
 		}
-		if in.Type() != mxfs.TypeSymlink {
+		if in.Type() != fs.TypeSymlink {
 			return cur, in, nil
 		}
 		t, err := s.vfs.Readlink(cur)
@@ -515,7 +515,7 @@ func (s *davServer) get(w http.ResponseWriter, r *http.Request, p string) {
 		s.fail(w, err, "读取 "+p)
 		return
 	}
-	if in.Type() == mxfs.TypeDir {
+	if in.Type() == fs.TypeDir {
 		http.Error(w, p+" 是目录", http.StatusMethodNotAllowed)
 		return
 	}
@@ -565,7 +565,7 @@ func (s *davServer) put(w http.ResponseWriter, r *http.Request, p string) {
 	var oldTag string
 	if in, err := s.vfs.Stat(p); err != nil {
 		existed = false
-	} else if in.Type() == mxfs.TypeDir {
+	} else if in.Type() == fs.TypeDir {
 		http.Error(w, p+" 是目录，不能当文件写", http.StatusMethodNotAllowed)
 		return
 	} else {
@@ -697,7 +697,7 @@ func (s *davServer) copyMove(w http.ResponseWriter, r *http.Request, p string) {
 	var err error
 	if r.Method == "MOVE" {
 		err = s.vfs.Rename(p, dst)
-	} else if sin, serr := s.vfs.Stat(p); serr == nil && sin.Type() == mxfs.TypeDir && r.Header.Get("Depth") == "0" {
+	} else if sin, serr := s.vfs.Stat(p); serr == nil && sin.Type() == fs.TypeDir && r.Header.Get("Depth") == "0" {
 		// Depth: 0 是"只复制集合本身、不要内容"（客户端用它建空目录），
 		// 不是"拒绝复制目录"—— fs.Copy 的 recursive=false 恰好是后者，所以单独走 Mkdir
 		err = s.vfs.Mkdir(dst, sin.Mode&0o777)
@@ -918,7 +918,7 @@ func (s *davServer) applyProps(r *http.Request, p string) (ok, bad []string) {
 
 // davFile 把 inode 包成 io.ReadSeeker，供 http.ServeContent 做 Range 与流式发送。
 type davFile struct {
-	vfs  *mxfs.FS
+	vfs  *fs.FS
 	ino  uint64
 	size int64
 	off  int64

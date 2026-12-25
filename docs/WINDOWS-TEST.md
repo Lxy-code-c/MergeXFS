@@ -3,47 +3,47 @@
 这份清单只做一件事：在真实 Windows 11 上把「双击就能用的文件管理器」和「读 Mac 的 APFS 盘」验一遍。
 每步都有**预期**。不符合就把该步的命令和完整报错贴回来，不用自己判断是不是 bug。
 
-准备：建一个测试目录，把 `mxfs-windows-amd64.exe` 放进去（比如 `E:\MergeXFS-Test\`）。
+准备：建一个测试目录，把 `mdrive-windows-amd64.exe` 放进去（比如 `E:\MergeDrive-Test\`）。
 
 ```powershell
-mkdir E:\MergeXFS-Test -Force
-cd E:\MergeXFS-Test
-# 把 mxfs-windows-amd64.exe 拷进来后，先解除"从网上下载"的锁定，再核哈希
-Unblock-File .\mxfs-windows-amd64.exe
-Get-FileHash .\mxfs-windows-amd64.exe -Algorithm SHA256
+mkdir E:\MergeDrive-Test -Force
+cd E:\MergeDrive-Test
+# 把 mdrive-windows-amd64.exe 拷进来后，先解除"从网上下载"的锁定，再核哈希
+Unblock-File .\mdrive-windows-amd64.exe
+Get-FileHash .\mdrive-windows-amd64.exe -Algorithm SHA256
 ```
 
-预期：哈希与 Release 里 `SHA256SUMS` 的 `mxfs-windows-amd64.exe` 那行一致。
-包里那个 `MergeXFS-Studio.exe` 就是 Release 的 `MergeXFS-Studio-amd64.exe`（只改了名字，字节完全一致），
-核对时对 `MergeXFS-Studio-amd64.exe` 那一行即可（哈希以本版 `SHA256SUMS` 为准）。
+预期：哈希与 Release 里 `SHA256SUMS` 的 `mdrive-windows-amd64.exe` 那行一致。
+包里那个 `MergeDrive-Studio.exe` 就是 Release 的 `MergeDrive-Studio-amd64.exe`（只改了名字，字节完全一致），
+核对时对 `MergeDrive-Studio-amd64.exe` 那一行即可（哈希以本版 `SHA256SUMS` 为准）。
 
 ---
 
 ## 1. 双击就开（30 秒，本轮新能力）
 
-在资源管理器里**直接双击** `MergeXFS-Studio.exe`。
+在资源管理器里**直接双击** `MergeDrive-Studio.exe`。
 
 预期：
 
 - **不弹黑窗**（GUI 子系统），浏览器自动打开 `http://127.0.0.1:8388/`，看到文件列表界面；
-- 任务栏 / 任务管理器里能看到一个带 M 图标的 `MergeXFS-Studio.exe`；
-- 默认卷在 `C:\Users\<你>\MergeXFS\studio.mxfs`，第一次自动新建 256 MiB。
+- 任务栏 / 任务管理器里能看到一个带 M 图标的 `MergeDrive-Studio.exe`；
+- 默认卷在 `C:\Users\<你>\MergeDrive\studio.mxfs`，第一次自动新建 256 MiB。
 
 **怎么退出**：界面左侧「维护」最下面 `⏻ 退出 Studio` → 确认 → 服务停、卷安全关闭（窄窗口在 `⋯` 面板里）。
-如果启动失败（端口被占、卷损坏等），会弹一个消息框写原因，日志在 `%LOCALAPPDATA%\MergeXFS\studio.log`。
+如果启动失败（端口被占、卷损坏等），会弹一个消息框写原因，日志在 `%LOCALAPPDATA%\MergeDrive\studio.log`。
 
-想要黑窗版（能看启动日志）就双击 `mxfs.exe`——它是同一个程序的控制台构建，不给参数也会直接开界面。
+想要黑窗版（能看启动日志）就双击 `mdrive.exe`——它是同一个程序的控制台构建，不给参数也会直接开界面。
 
 ## 2. 大目录不卡（虚拟滚动，本轮新能力）
 
 先造一批文件，再导入卷里看界面反应。另开一个 PowerShell：
 
 ```powershell
-cd E:\MergeXFS-Test
+cd E:\MergeDrive-Test
 # 造 20000 个小文件（约 20~40 秒）
 $d = ".\many"; New-Item -ItemType Directory -Force $d | Out-Null
 1..20000 | ForEach-Object { "x" | Out-File -Encoding ascii "$d\file-$_.txt" }
-.\mxfs-windows-amd64.exe import .\studio.mxfs .\many /many
+.\mdrive-windows-amd64.exe import .\studio.mxfs .\many /many
 ```
 
 回浏览器，进入 `/many`，预期：
@@ -80,7 +80,7 @@ $d = ".\many"; New-Item -ItemType Directory -Force $d | Out-Null
 ## 5. 上传断点续传（本轮新能力）
 
 ```powershell
-cd E:\MergeXFS-Test
+cd E:\MergeDrive-Test
 fsutil file createnew .\big20m.bin 20971520   # 20 MiB
 ```
 
@@ -102,9 +102,9 @@ Get-FileHash .\big20m.bin, .\Downloads\big20m.bin -Algorithm SHA256
 
 ## 6. APFS：读 Mac 的盘（本轮新能力）
 
-把任意一个 Mac 上来的 `.dmg` 放到 `E:\MergeXFS-Test\`，界面上点「外接磁盘」按钮：
+把任意一个 Mac 上来的 `.dmg` 放到 `E:\MergeDrive-Test\`，界面上点「外接磁盘」按钮：
 
-1. 路径填 `E:\MergeXFS-Test\你的.dmg`，口令留空，点「打开」；
+1. 路径填 `E:\MergeDrive-Test\你的.dmg`，口令留空，点「打开」；
 2. 预期：提示读到 N 个卷，出现卷切换下拉；
 3. 浏览目录，点文件看大小/预览；
 4. 点某一行的「导入」→ 文件进当前目录，下载出来与原文件哈希一致。
@@ -112,9 +112,9 @@ Get-FileHash .\big20m.bin, .\Downloads\big20m.bin -Algorithm SHA256
 命令行等价：
 
 ```powershell
-.\mxfs-windows-amd64.exe apfs info .\你的.dmg
-.\mxfs-windows-amd64.exe apfs ls .\你的.dmg / -l
-.\mxfs-windows-amd64.exe apfs extract .\你的.dmg / --to .\frommac
+.\mdrive-windows-amd64.exe apfs info .\你的.dmg
+.\mdrive-windows-amd64.exe apfs ls .\你的.dmg / -l
+.\mdrive-windows-amd64.exe apfs extract .\你的.dmg / --to .\frommac
 ```
 
 预期：能列出卷名、块大小；`ls -l` 里时间是**正常年份**（不是 1970，也不是 2057）。
@@ -130,24 +130,24 @@ Get-FileHash .\big20m.bin, .\Downloads\big20m.bin -Algorithm SHA256
 
 ```powershell
 # 指定卷开界面、指定端口、不开浏览器
-.\mxfs-windows-amd64.exe ui .\t1.mxfs --addr 127.0.0.1:8399 --no-open
+.\mdrive-windows-amd64.exe ui .\t1.mxfs --addr 127.0.0.1:8399 --no-open
 
 # 基本读写
-.\mxfs-windows-amd64.exe mkfs .\t1.mxfs --size 256M --casefold
+.\mdrive-windows-amd64.exe mkfs .\t1.mxfs --size 256M --casefold
 "hello windows" | Out-File -Encoding utf8 .\a.txt
-.\mxfs-windows-amd64.exe put .\t1.mxfs .\a.txt /a.txt
-.\mxfs-windows-amd64.exe cat .\t1.mxfs /a.txt
-.\mxfs-windows-amd64.exe ls .\t1.mxfs -l /
+.\mdrive-windows-amd64.exe put .\t1.mxfs .\a.txt /a.txt
+.\mdrive-windows-amd64.exe cat .\t1.mxfs /a.txt
+.\mdrive-windows-amd64.exe ls .\t1.mxfs -l /
 
 # 中文 / emoji / 长名字
-.\mxfs-windows-amd64.exe mkdir .\t1.mxfs /中文/二级 -p
-.\mxfs-windows-amd64.exe put .\t1.mxfs .\a.txt "/中文/二级/文件 🚀.txt"
-.\mxfs-windows-amd64.exe ls .\t1.mxfs /中文/二级
+.\mdrive-windows-amd64.exe mkdir .\t1.mxfs /中文/二级 -p
+.\mdrive-windows-amd64.exe put .\t1.mxfs .\a.txt "/中文/二级/文件 🚀.txt"
+.\mdrive-windows-amd64.exe ls .\t1.mxfs /中文/二级
 
 # 体检与快照
-.\mxfs-windows-amd64.exe fsck .\t1.mxfs
-.\mxfs-windows-amd64.exe snap create .\t1.mxfs
-.\mxfs-windows-amd64.exe snap list .\t1.mxfs
+.\mdrive-windows-amd64.exe fsck .\t1.mxfs
+.\mdrive-windows-amd64.exe snap create .\t1.mxfs
+.\mdrive-windows-amd64.exe snap list .\t1.mxfs
 ```
 
 预期：中文/emoji 原样列出，不出现 `?`；`fsck` 报健康。
@@ -156,7 +156,7 @@ Get-FileHash .\big20m.bin, .\Downloads\big20m.bin -Algorithm SHA256
 
 ```powershell
 # 窗口 A（别关）
-.\mxfs-windows-amd64.exe webdav .\t1.mxfs --addr 127.0.0.1:8099 --user me --http-pass Test1234!
+.\mdrive-windows-amd64.exe webdav .\t1.mxfs --addr 127.0.0.1:8099 --user me --http-pass Test1234!
 
 # 窗口 B
 net use Z: \\127.0.0.1@8099\DavWWWRoot /user:me Test1234! /persistent:no
@@ -171,14 +171,14 @@ net use Z: /delete
 界面正在传大文件时，直接结束进程：
 
 ```powershell
-Get-Process mxfs-windows-amd64 | Stop-Process -Force
+Get-Process mdrive-windows-amd64 | Stop-Process -Force
 ```
 
 重新打开：
 
 ```powershell
-.\mxfs-windows-amd64.exe fsck .\studio.mxfs
-.\mxfs-windows-amd64.exe ls .\studio.mxfs /many
+.\mdrive-windows-amd64.exe fsck .\studio.mxfs
+.\mdrive-windows-amd64.exe ls .\studio.mxfs /many
 ```
 
 预期：能打开、`fsck` 报健康；被中断的文件要么不存在、要么完整，不出现半截乱码。
@@ -188,8 +188,8 @@ Get-Process mxfs-windows-amd64 | Stop-Process -Force
 ```powershell
 $d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
 1..3000 | ForEach-Object { "x" | Out-File -Encoding ascii "$d\t-$_.txt" }
-.\mxfs-windows-amd64.exe import .\studio.mxfs .\tiny /tiny
-.\mxfs-windows-amd64.exe info .\studio.mxfs
+.\mdrive-windows-amd64.exe import .\studio.mxfs .\tiny /tiny
+.\mdrive-windows-amd64.exe info .\studio.mxfs
 ```
 
 预期：3000 个全部导入成功，`info` 里的"已用"远小于卷容量（旧版本会在第几千个时报"空间不足"，而 `info` 只用了几个 MiB）。
@@ -222,15 +222,15 @@ $d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
 
 ## v0.1.25 新增：三条命令顺手验一下
 
-这三条都在同一个命令行窗口里跑（`mxfs.exe`），不需要界面。
+这三条都在同一个命令行窗口里跑（`mdrive.exe`），不需要界面。
 
 ### A. 卷内查找
 
 ```powershell
-.\mxfs.exe mkdir t.mxfs /2026 -p
-.\mxfs.exe put t.mxfs .\README.md /2026/照片-001.txt
-.\mxfs.exe find t.mxfs 照片
-.\mxfs.exe find t.mxfs '*.MD' -i -type f
+.\mdrive.exe mkdir t.mxfs /2026 -p
+.\mdrive.exe put t.mxfs .\README.md /2026/照片-001.txt
+.\mdrive.exe find t.mxfs 照片
+.\mdrive.exe find t.mxfs '*.MD' -i -type f
 ```
 
 预期：第一条 `find` 打出 `/2026/照片-001.txt` 和 `共 1 条`；第二条能命中 `.md` 文件（`-i` 忽略大小写）。
@@ -238,10 +238,10 @@ $d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
 ### B. 快照对比
 
 ```powershell
-.\mxfs.exe snap t.mxfs create before
-.\mxfs.exe put t.mxfs .\README.md /2026/新文件.txt
-.\mxfs.exe rm t.mxfs /2026/照片-001.txt
-.\mxfs.exe diff t.mxfs 1
+.\mdrive.exe snap t.mxfs create before
+.\mdrive.exe put t.mxfs .\README.md /2026/新文件.txt
+.\mdrive.exe rm t.mxfs /2026/照片-001.txt
+.\mdrive.exe diff t.mxfs 1
 ```
 
 预期：输出 `+ /2026/新文件.txt`、`- /2026/照片-001.txt`、`共 3 处差异：新增 1、删除 1、修改 1`
@@ -250,11 +250,11 @@ $d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
 ### C. 加密卷体检（重点）
 
 ```powershell
-.\mxfs.exe mkfs v.mxfs --size 64M --pass 'winpass1234'
-.\mxfs.exe put v.mxfs .\README.md /a.txt --pass 'winpass1234'
-.\mxfs.exe harden v.mxfs --pass 'winpass1234' --check
-.\mxfs.exe harden v.mxfs --pass 'winpass1234'
-.\mxfs.exe cat v.mxfs /a.txt --pass 'winpass1234'
+.\mdrive.exe mkfs v.mxfs --size 64M --pass 'winpass1234'
+.\mdrive.exe put v.mxfs .\README.md /a.txt --pass 'winpass1234'
+.\mdrive.exe harden v.mxfs --pass 'winpass1234' --check
+.\mdrive.exe harden v.mxfs --pass 'winpass1234'
+.\mdrive.exe cat v.mxfs /a.txt --pass 'winpass1234'
 ```
 
 预期：`--check` 报「旧格式（盐为 0）0 个」（新卷本来就是新格式）；`harden` 打印重封块数；
@@ -264,11 +264,11 @@ $d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
 ## v0.1.26 新增：usage 占用统计顺手验一下
 
 ```powershell
-.\mxfs.exe mkdir t.mxfs /d -p
-.\mxfs.exe put t.mxfs .\README.md /a.txt
-.\mxfs.exe put t.mxfs .\README.md /d/b.txt
-.\mxfs.exe usage t.mxfs /
-.\mxfs.exe usage t.mxfs /d
+.\mdrive.exe mkdir t.mxfs /d -p
+.\mdrive.exe put t.mxfs .\README.md /a.txt
+.\mdrive.exe put t.mxfs .\README.md /d/b.txt
+.\mdrive.exe usage t.mxfs /
+.\mdrive.exe usage t.mxfs /d
 ```
 
 预期：第一条 `usage /` 打印总大小、文件数（2）、目录数（2），下面列出 `a.txt` 和 `d/` 两项明细；

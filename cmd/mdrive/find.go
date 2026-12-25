@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"mergexfs/internal/fs"
+	"mergedrive/internal/fs"
 )
 
 // cmdFind 在卷里按名字找东西。参数：关键词（可带 * ?）、-i、-type f|d、--max N。
@@ -46,7 +46,7 @@ func cmdFind(f *fs.FS, args []string) error {
 			}
 			opt.Max = n
 		case a == "-h" || a == "--help":
-			fmt.Println("用法: mxfs find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]")
+			fmt.Println("用法: mdrive find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]")
 			return nil
 		default:
 			rest = append(rest, a)
@@ -62,7 +62,7 @@ func cmdFind(f *fs.FS, args []string) error {
 		return fmt.Errorf("-type 只能是 f（文件）或 d（目录）")
 	}
 	if len(rest) == 0 {
-		return fmt.Errorf("用法: mxfs find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]")
+		return fmt.Errorf("用法: mdrive find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]")
 	}
 	// 关键词里带空格的情况：把剩下的位置参数拼回去
 	opt.Pattern = strings.Join(rest, " ")
@@ -101,14 +101,14 @@ func cmdDiff(f *fs.FS, args []string) error {
 		case "-q", "--quiet":
 			quiet = true
 		case "-h", "--help":
-			fmt.Println("用法: mxfs diff <镜像> <快照 id> [-q]")
+			fmt.Println("用法: mdrive diff <镜像> <快照 id> [-q]")
 			return nil
 		default:
 			rest = append(rest, a)
 		}
 	}
 	if len(rest) != 1 {
-		return fmt.Errorf("用法: mxfs diff <镜像> <快照 id>（先用 mxfs snap <镜像> list 看编号）")
+		return fmt.Errorf("用法: mdrive diff <镜像> <快照 id>（先用 mdrive snap <镜像> list 看编号）")
 	}
 	id, err := strconv.ParseUint(strings.TrimPrefix(rest[0], "#"), 10, 64)
 	if err != nil {
@@ -163,10 +163,10 @@ func cmdHarden(f *fs.FS, args []string) error {
 		case "--check":
 			check = true
 		case "-h", "--help":
-			fmt.Println("用法: mxfs harden <镜像> [--pass 口令] [-q]")
+			fmt.Println("用法: mdrive harden <镜像> [--pass 口令] [-q]")
 			return nil
 		default:
-			return fmt.Errorf("未知参数 %q（用法: mxfs harden <镜像> [-q]）", a)
+			return fmt.Errorf("未知参数 %q（用法: mdrive harden <镜像> [-q]）", a)
 		}
 	}
 	if !f.Encrypted() {
@@ -182,7 +182,7 @@ func cmdHarden(f *fs.FS, args []string) error {
 			fmt.Println("结论：全部是新格式，没有 nonce 复用风险。")
 			return nil
 		}
-		fmt.Printf("结论：有 %d 个块存在 nonce 复用风险，跑一次 mxfs harden <镜像> 洗一遍即可。\n", legacy)
+		fmt.Printf("结论：有 %d 个块存在 nonce 复用风险，跑一次 mdrive harden <镜像> 洗一遍即可。\n", legacy)
 		return nil
 	}
 	if !quiet {
@@ -207,7 +207,7 @@ func cmdHarden(f *fs.FS, args []string) error {
 }
 
 // cmdUsage 统计目录/文件占用：总大小、文件/目录数，外加顶层各项的明细（按占用降序）。
-// 用法：mxfs usage <镜像> [路径]
+// 用法：mdrive usage <镜像> [路径]
 func cmdUsage(f *fs.FS, args []string) error {
 	path := "/"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {

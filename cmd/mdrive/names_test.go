@@ -71,7 +71,7 @@ func TestExportNameBlocksTraversal(t *testing.T) {
 		}
 	}
 	// 真正落盘时再确认一次：拼出来的路径必须还在目标目录里
-	base := "/tmp/mxfs-export"
+	base := "/tmp/mdrive-export"
 	for _, in := range []string{"..", "../x", "a/b", ".", "../../etc/passwd"} {
 		got := filepath.Join(base, exportName(in))
 		if !strings.HasPrefix(got, base+string(filepath.Separator)) {

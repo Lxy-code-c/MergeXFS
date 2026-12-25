@@ -4,7 +4,7 @@ import (
 	"errors"
 	"fmt"
 
-	"mergexfs/internal/disk"
+	"mergedrive/internal/disk"
 )
 
 // ResealAll 把已占用的块逐块重封一遍（内容不变，只换密文 nonce）。
@@ -36,7 +36,7 @@ func (fs *FS) ResealAll(progress func(done, total uint64)) (uint64, error) {
 			continue
 		}
 		if err := fs.dev.ReadBlock(b, buf); err != nil {
-			return n, fmt.Errorf("块 %d 读不出来（先跑 mxfs fsck）: %w", b, err)
+			return n, fmt.Errorf("块 %d 读不出来（先跑 mdrive fsck）: %w", b, err)
 		}
 		if err := fs.dev.WriteBlock(b, buf); err != nil {
 			return n, fmt.Errorf("块 %d 写不回去: %w", b, err)

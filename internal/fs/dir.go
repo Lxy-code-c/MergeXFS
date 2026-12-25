@@ -6,7 +6,7 @@ import (
 	"path"
 	"strings"
 
-	"mergexfs/internal/btree"
+	"mergedrive/internal/btree"
 )
 
 // resolve 解析路径，支持 "." 与 ".."（用目录栈维护）。

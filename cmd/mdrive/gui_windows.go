@@ -19,8 +19,8 @@ func runStudioHeadless() error {
 	return cmdUI(nil)
 }
 
-// studioLogPath 返回 GUI 版本的日志位置：%LOCALAPPDATA%\MergeXFS\studio.log
-// （取不到就用用户目录下的 MergeXFS\studio.log）。
+// studioLogPath 返回 GUI 版本的日志位置：%LOCALAPPDATA%\MergeDrive\studio.log
+// （取不到就用用户目录下的 MergeDrive\studio.log）。
 func studioLogPath() string {
 	base, err := os.UserCacheDir() // Windows 上是 %LOCALAPPDATA%
 	if err != nil || base == "" {
@@ -28,9 +28,9 @@ func studioLogPath() string {
 		if herr != nil || home == "" {
 			return ""
 		}
-		base = filepath.Join(home, "MergeXFS")
+		base = filepath.Join(home, "MergeDrive")
 	}
-	dir := filepath.Join(base, "MergeXFS")
+	dir := filepath.Join(base, "MergeDrive")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return ""
 	}
@@ -68,6 +68,6 @@ func fatalGUI(err error) {
 	}
 	msg := err.Error()
 	appendStudioLog("错误: " + msg)
-	messageBox("MergeXFS Studio 启动失败", msg+"\n\n日志："+studioLogPath())
+	messageBox("MergeDrive Studio 启动失败", msg+"\n\n日志："+studioLogPath())
 	os.Exit(1)
 }

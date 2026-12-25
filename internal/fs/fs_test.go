@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"mergexfs/internal/btree"
-	"mergexfs/internal/disk"
+	"mergedrive/internal/btree"
+	"mergedrive/internal/disk"
 )
 
 func mkfsMem(t *testing.T, blocks uint64, opt FormatOptions) (*FS, *disk.MemDevice) {
@@ -45,7 +45,7 @@ func TestBasicFileOps(t *testing.T) {
 	if err := fsx.MkdirAll("/a/b/c", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	content := []byte("你好，MergeXFS！跨系统文件系统。")
+	content := []byte("你好，MergeDrive！跨系统文件系统。")
 	if err := fsx.WriteFile("/docs/hello.txt", content); err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ func TestCompressionAndDedup(t *testing.T) {
 	defer fsx.Close()
 
 	// 高度可压缩内容 1MB
-	block := bytes.Repeat([]byte("MergeXFS 压缩测试 "), 4000)
+	block := bytes.Repeat([]byte("MergeDrive 压缩测试 "), 4000)
 	if err := fsx.WriteFile("/z", block); err != nil {
 		t.Fatal(err)
 	}

@@ -9,8 +9,8 @@ import (
 	"math"
 	"sync"
 
-	"mergexfs/internal/btree"
-	"mergexfs/internal/disk"
+	"mergedrive/internal/btree"
+	"mergedrive/internal/disk"
 )
 
 // 压缩算法

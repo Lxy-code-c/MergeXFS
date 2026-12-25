@@ -1,4 +1,4 @@
-module mergexfs
+module mergedrive
 
 go 1.27.1
 
@@ -25,9 +25,9 @@ require (
 	github.com/ulikunitz/xz v0.5.17 // indirect
 	github.com/vbauerster/mpb/v7 v7.5.3 // indirect
 	github.com/xi2/xz v0.0.0-20171230120015-48954b6210f8 // indirect
-	mergexfs.local/lzgo v0.0.0 // indirect
+	mergedrive.local/lzgo v0.0.0 // indirect
 )
 
 replace github.com/blacktop/lzfse-cgo => ./third_party/lzfse/lzshim
 
-replace mergexfs.local/lzgo => ./third_party/lzfse/lzgo
+replace mergedrive.local/lzgo => ./third_party/lzfse/lzgo

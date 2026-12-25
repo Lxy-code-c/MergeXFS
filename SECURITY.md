@@ -1,6 +1,6 @@
 # 安全说明
 
-> 完整的威胁模型、加密块格式、nonce 复用原理与 `mxfs harden` 用法见 **[docs/SECURITY.md](docs/SECURITY.md)**。
+> 完整的威胁模型、加密块格式、nonce 复用原理与 `mdrive harden` 用法见 **[docs/SECURITY.md](docs/SECURITY.md)**。
 > 这份根目录文件只放一句话结论和上报入口。
 
 ## v0.1.25 修掉的严重问题（必看）
@@ -9,7 +9,7 @@ v0.1.24 及更早版本：加密卷块头 `[12:16]` 的 nonce 盐恒为 0，nonc
 超级块每提交一次事务就在同一个块号上重写、内容不同 → **AES-GCM nonce 复用**（CWE-323）：
 两条密文异或 = 两份明文异或，GHASH 认证密钥 H 可被解出，同卷标签可伪造。
 
-修复：每写一块换一次随机盐，`nonce = 块号 || 盐`，盐进 AAD（被认证）。老卷用 `mxfs harden <镜像>` 洗一遍，
+修复：每写一块换一次随机盐，`nonce = 块号 || 盐`，盐进 AAD（被认证）。老卷用 `mdrive harden <镜像>` 洗一遍，
 `--check` 只体检。升级是向下兼容的（新读旧可以，旧读新不行）。
 
 ## 报告问题

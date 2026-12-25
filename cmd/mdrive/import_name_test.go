@@ -3,8 +3,8 @@ package main
 import (
 	"testing"
 
-	"mergexfs/internal/disk"
-	"mergexfs/internal/fs"
+	"mergedrive/internal/disk"
+	"mergedrive/internal/fs"
 )
 
 func newTestFS(t *testing.T) *fs.FS {

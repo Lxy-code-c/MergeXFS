@@ -7,7 +7,7 @@ import (
 	"sort"
 	"testing"
 
-	"mergexfs/internal/disk"
+	"mergedrive/internal/disk"
 )
 
 type testStore struct {

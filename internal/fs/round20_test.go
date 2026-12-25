@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"mergexfs/internal/disk"
+	"mergedrive/internal/disk"
 )
 
 // mkfsMemPass 建一个加密卷（带口令），返回 FS 与设备。

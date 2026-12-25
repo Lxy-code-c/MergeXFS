@@ -4,7 +4,7 @@ import (
 	"strings"
 	"unicode"
 
-	"mergexfs/internal/btree"
+	"mergedrive/internal/btree"
 )
 
 // 名字折叠（casefold + 规范分解）
