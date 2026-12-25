@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -202,5 +203,52 @@ func cmdHarden(f *fs.FS, args []string) error {
 		return err
 	}
 	fmt.Printf("重封完成：%d 个块已换新盐（旧格式的 nonce 复用风险已消除）\n", n)
+	return nil
+}
+
+// cmdUsage 统计目录/文件占用：总大小、文件/目录数，外加顶层各项的明细（按占用降序）。
+// 用法：mxfs usage <镜像> [路径]
+func cmdUsage(f *fs.FS, args []string) error {
+	path := "/"
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		path = args[0]
+	}
+	u, err := f.Usage(path)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("路径 %s：%s，文件 %d，目录 %d，符号链接 %d\n",
+		path, humanBytes(int64(u.Bytes)), u.Files, u.Dirs, u.Links)
+
+	ents, err := f.List(path)
+	if err != nil {
+		return nil // 给的是文件，没有子项明细
+	}
+	type row struct {
+		name  string
+		bytes uint64
+		isDir bool
+	}
+	rows := make([]row, 0, len(ents))
+	for _, e := range ents {
+		child := path
+		if !strings.HasSuffix(child, "/") {
+			child += "/"
+		}
+		child += e.Name
+		cu, err := f.Usage(child)
+		if err != nil {
+			continue
+		}
+		rows = append(rows, row{name: e.Name, bytes: cu.Bytes, isDir: cu.Dirs > 0})
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].bytes > rows[j].bytes })
+	for _, r := range rows {
+		mark := ""
+		if r.isDir {
+			mark = "/"
+		}
+		fmt.Printf("  %-30s %10s%s\n", r.name+mark, humanBytes(int64(r.bytes)), "")
+	}
 	return nil
 }

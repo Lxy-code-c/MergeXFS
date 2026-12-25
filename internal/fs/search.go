@@ -274,3 +274,43 @@ func (fs *FS) DiffSnapshot(id uint64) ([]DiffEntry, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil
 }
+
+// UsageResult 是一个目录/文件的占用统计。
+type UsageResult struct {
+	Bytes uint64 // 文件总字节（目录本身不占数据块）
+	Files uint64
+	Dirs  uint64
+	Links uint64
+}
+
+// Usage 递归统计路径下的占用。给文件就只统计它自己；给目录就汇总整棵子树。
+func (fs *FS) Usage(path string) (*UsageResult, error) {
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	in, err := tx.resolve(path)
+	if err != nil {
+		return nil, err
+	}
+	res := &UsageResult{}
+	sum := func(in *Inode) {
+		switch in.Type() {
+		case TypeDir:
+			res.Dirs++
+		case TypeSymlink:
+			res.Links++
+		default:
+			res.Files++
+			res.Bytes += in.Size
+		}
+	}
+	if !in.IsDir() {
+		sum(in)
+		return res, nil
+	}
+	// walkTree 会先把根目录本身喂给回调，再往下递归，根目录只计一次。
+	err = walkTree(tx.fs.tree, in.Ino, FindMaxDirs, FindMaxDepth, func(p string, child *Inode) bool {
+		sum(child)
+		return true
+	})
+	return res, err
+}

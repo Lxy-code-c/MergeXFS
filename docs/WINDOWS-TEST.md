@@ -260,3 +260,16 @@ $d = ".\tiny"; New-Item -ItemType Directory -Force $d | Out-Null
 预期：`--check` 报「旧格式（盐为 0）0 个」（新卷本来就是新格式）；`harden` 打印重封块数；
 最后 `cat` 原文一致。**如果你有 v0.1.24 或更早版本建的加密卷**，`--check` 会报出非 0 的旧块数，
 跑一次不带 `--check` 的 `harden` 洗掉它——之后请只用 v0.1.25+ 的二进制读这个卷。
+
+## v0.1.26 新增：usage 占用统计顺手验一下
+
+```powershell
+.\mxfs.exe mkdir t.mxfs /d -p
+.\mxfs.exe put t.mxfs .\README.md /a.txt
+.\mxfs.exe put t.mxfs .\README.md /d/b.txt
+.\mxfs.exe usage t.mxfs /
+.\mxfs.exe usage t.mxfs /d
+```
+
+预期：第一条 `usage /` 打印总大小、文件数（2）、目录数（2），下面列出 `a.txt` 和 `d/` 两项明细；
+第二条只统计 `/d` 子树，只报 `b.txt`。

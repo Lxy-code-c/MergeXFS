@@ -505,6 +505,9 @@ func (tx *Txn) Truncate(in *Inode, size int64) error {
 	return tx.putInode(in)
 }
 
+// ReadAll 一次性读入内存的上限：超过就拒绝，避免按假 Size 预分配炸内存。
+const readAllCap = 1 << 30
+
 // ReadAll 读取整个文件。
 func (fs *FS) ReadAll(path string) ([]byte, error) {
 	tx := fs.BeginRead()
@@ -519,14 +522,34 @@ func (fs *FS) ReadAll(path string) ([]byte, error) {
 	if in.IsSymlink() {
 		return nil, ErrIsSymlink
 	}
-	out := make([]byte, in.Size)
-	if in.Size == 0 {
-		return out, nil
+	// 不按 in.Size 一次性预分配：坏镜像里 inode 的 Size 可以被改成几个 GiB，
+	// 先 make 就直接 OOM 了，读 extent 时再报错已经太晚。改成按 chunk 流式攒，
+	// 攒到上限就拒绝——真实内容多少就读多少，不跟着假的 Size 走。
+	if in.Size > readAllCap {
+		return nil, ErrTooBig
 	}
-	if _, err := tx.ReadAt(in, 0, out); err != nil && err != io.EOF {
-		return nil, err
+	var buf bytes.Buffer
+	buf.Grow(int(min(in.Size, 1<<20)))
+	b := make([]byte, ChunkSize)
+	var off int64
+	for off < int64(in.Size) {
+		n := int64(ChunkSize)
+		if rem := int64(in.Size) - off; rem < n {
+			n = rem
+		}
+		m, rerr := tx.ReadAt(in, off, b[:n])
+		if m > 0 {
+			buf.Write(b[:m])
+			off += int64(m)
+		}
+		if rerr != nil && rerr != io.EOF {
+			return nil, rerr
+		}
+		if m == 0 {
+			break
+		}
 	}
-	return out, nil
+	return buf.Bytes(), nil
 }
 
 // WriteFile 覆盖写整个文件（一次事务、一次提交）。

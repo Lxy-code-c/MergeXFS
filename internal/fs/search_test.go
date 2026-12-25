@@ -213,3 +213,32 @@ func TestResealAllRejectsPlain(t *testing.T) {
 		t.Fatal("明文卷重封应当报错")
 	}
 }
+
+func TestUsage(t *testing.T) {
+	f := newFindFS(t)
+	if err := f.Symlink("/a/照片-001.txt", "/link"); err != nil {
+		t.Fatal(err)
+	}
+	u, err := f.Usage("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 三个文件：one(3)+two(3)+three(5)=11 B；目录：/、/a、/b、/b/c 共 4；符号链接 1。
+	if u.Bytes != 11 || u.Files != 3 || u.Dirs != 4 || u.Links != 1 {
+		t.Fatalf("根目录统计不对: %+v", u)
+	}
+	ua, err := f.Usage("/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ua.Bytes != 3 || ua.Files != 1 || ua.Dirs != 1 {
+		t.Fatalf("/a 统计不对: %+v", ua)
+	}
+	ul, err := f.Usage("/link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ul.Links != 1 || ul.Files != 0 {
+		t.Fatalf("链接统计不对: %+v", ul)
+	}
+}

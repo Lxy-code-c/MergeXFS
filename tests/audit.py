@@ -2013,6 +2013,37 @@ def _():
     assert "没有差异" in out, out
 
 
+@case("usage", "usage 统计大小与文件数，目录递归汇总，子项明细按占用排列")
+def _():
+    p = img("usage1.mxfs")
+    mx("mkdir", p, "/d")
+    mx("put", p, wf("a.txt", b"0123456789"), "/a.txt")          # 10 B
+    mx("put", p, wf("b.txt", b"01234567890123456789"), "/d/b.txt")  # 20 B
+    out = mx("usage", p, "/").stdout.decode()
+    assert "30 B" in out and "文件 2" in out, out
+    out = mx("usage", p, "/d").stdout.decode()
+    assert "20 B" in out and "文件 1" in out, out
+    # 给单个文件也只报它自己
+    out = mx("usage", p, "/a.txt").stdout.decode()
+    assert "10 B" in out, out
+
+
+@case("dav", "WebDAV：Destination 指向另一台主机/端口直接拒绝（400）")
+def _():
+    p = img("dav-cross.mxfs", size="32M")
+    srv = dav(p)
+    try:
+        st, _, _ = srv.req("PUT", "/a.txt", body=b"x")
+        assert st in (201, 204), st
+        st, _, _ = srv.req("MOVE", "/a.txt",
+                            headers={"Destination": "http://evil.example.com:9999/b.txt"})
+        assert st == 400, f"跨主机 Destination 应 400，实际 {st}"
+        assert srv.req("GET", "/b.txt")[0] == 404
+    finally:
+        srv.close()
+    mx("fsck", p)
+
+
 @case("dav", "WebDAV：锁令牌不可预测（两次 LOCK 的令牌不同且是 128 位随机）")
 def _():
     import re as _re
@@ -2066,7 +2097,7 @@ GROUPS = set(sys.argv[1:])
 
 
 def main():
-    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "find", "diff", "grow", "export", "ro", "pass", "sec", "lock", "misc", "journal", "junk", "cross", "ux", "dav", "ui", "apfs"]
+    order = ["mkfs", "read", "write", "dir", "cp", "mv", "meta", "fsck", "snap", "find", "diff", "usage", "grow", "export", "ro", "pass", "sec", "lock", "misc", "journal", "junk", "cross", "ux", "dav", "ui", "apfs"]
     fails = 0
     for g in order:
         rows = [r for r in results if r[0] == g]

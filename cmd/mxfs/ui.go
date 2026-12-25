@@ -1226,6 +1226,10 @@ func (s *uiServer) apiSearch(w http.ResponseWriter, r *http.Request) {
 // 传完 POST /api/upload/finish?dir=&name=&size= 才真正写进卷。
 // 中途断网/刷新页面，重发时先 GET /api/upload/status 拿到已收字节，从那里续。
 
+// 单个分片上传在本机临时目录的上限：超过就拒绝并清掉半截文件，
+// 避免异常客户端一直 POST 把系统临时盘写满。
+const maxUploadPartBytes = 4 << 30
+
 // uploadPartPath 把 (卷, 目录, 文件名) 映射到一个临时文件；不把名字拼进路径，
 // 避免奇怪字符影响路径（同时天然防止穿越）。
 //
@@ -1317,6 +1321,11 @@ func (s *uiServer) apiUploadChunk(w http.ResponseWriter, r *http.Request) {
 	cerr := f.Close()
 	if cpErr != nil || cerr != nil {
 		fail(w, http.StatusInternalServerError, fmt.Errorf("写入分片: %v", cpErr))
+		return
+	}
+	if have+n > maxUploadPartBytes {
+		_ = os.Remove(part)
+		fail(w, http.StatusRequestEntityTooLarge, fmt.Errorf("上传超过单机上限 %s", humanBytes(maxUploadPartBytes)))
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true, "received": off + n})
@@ -1416,7 +1425,9 @@ func (s *uiServer) apiArchive(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		for _, e := range ents {
-			if err := walk(path.Join(p, e.Name), rel+"/"+e.Name, depth+1); err != nil {
+			// 条目名逐段做可移植转义：坏镜像里可能有反斜杠、".." 这类名字，
+			// 直接进 zip 在 Windows 解压会把文件写到包外（zip slip）。
+			if err := walk(path.Join(p, e.Name), rel+"/"+exportName(e.Name), depth+1); err != nil {
 				return err
 			}
 		}
@@ -1427,6 +1438,8 @@ func (s *uiServer) apiArchive(w http.ResponseWriter, r *http.Request) {
 		base := path.Base(p)
 		if p == "/" {
 			base = "root"
+		} else {
+			base = exportName(base)
 		}
 		if err := walk(p, base, 0); err != nil {
 			s.mu.Unlock()

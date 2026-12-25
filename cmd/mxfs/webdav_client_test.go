@@ -24,6 +24,7 @@ func TestDestinationPercentDecoded(t *testing.T) {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest("MOVE", "/a.txt", nil)
+	req.Host = "127.0.0.1:8080"
 	req.Header.Set("Destination", "http://127.0.0.1:8080/%E6%90%AC%E8%B5%B0.bin")
 	w := httptest.NewRecorder()
 	s.copyMove(w, req, "/a.txt")
@@ -129,5 +130,25 @@ func TestProppatchReadOnlyIgnored(t *testing.T) {
 	}
 	if after.Mtime != before.Mtime {
 		t.Fatal("只读挂载却改了修改时间")
+	}
+}
+
+// Destination 指向另一台主机/端口时必须拒绝，不跟着跨主机 URI 走。
+func TestDestinationCrossHostRejected(t *testing.T) {
+	s, done := newDavSrv(t)
+	defer done()
+	if err := s.vfs.WriteFile("/a.txt", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("MOVE", "/a.txt", nil)
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Destination", "http://evil.example.com:9999/b.txt")
+	w := httptest.NewRecorder()
+	s.copyMove(w, req, "/a.txt")
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("跨主机 Destination 应 400，实际 %d", w.Code)
+	}
+	if _, err := s.vfs.Stat("/b.txt"); err == nil {
+		t.Fatal("跨主机目标被写进了卷")
 	}
 }

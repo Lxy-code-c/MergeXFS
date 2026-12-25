@@ -642,6 +642,13 @@ func (s *davServer) copyMove(w http.ResponseWriter, r *http.Request, p string) {
 		http.Error(w, "缺少 Destination 头", http.StatusBadRequest)
 		return
 	}
+	// Destination 是完整 URI 时，主机必须和当前请求一致：指向别的主机/端口
+	// 直接拒绝（本服务只在卷内操作，跨主机不是合法目标）。
+	if du, derr := url.Parse(dstHdr); derr == nil && du.Host != "" &&
+		!strings.EqualFold(du.Host, r.Host) {
+		http.Error(w, "Destination 指向另一台主机，拒绝", http.StatusBadRequest)
+		return
+	}
 	dp := dstHdr
 	if i := strings.Index(dp, "://"); i >= 0 {
 		dp = dp[i+3:]

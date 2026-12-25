@@ -49,6 +49,7 @@ const usage = `MergeXFS (mxfs) — 跨系统统一文件系统
   mxfs snap <镜像> create <名称> | list | rm <id> | rollback <id>
   mxfs find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]   # 卷里按名字找
   mxfs diff <镜像> <快照 id> [-q]        # 快照和现在比：新增/删除/修改
+  mxfs usage <镜像> [路径]               # 统计目录/文件占用与文件数
   mxfs ui   <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--no-open]   # 图形界面（不给镜像就用 ~/MergeXFS/studio.mxfs）
   mxfs apfs info|vols|ls|cat|extract|import|snaps <dmg|img|设备> …              # 读 Mac 的 APFS 盘（只读）
   mxfs rekey <镜像> --new-pass 新口令 [--pass 旧口令]
@@ -162,6 +163,8 @@ func main() {
 		err = cmdRekey(args)
 	case "harden":
 		err = withFS(args, cmdHarden)
+	case "usage":
+		err = withFS(args, cmdUsage)
 	case "ui":
 		err = cmdUI(args)
 	case "apfs":
