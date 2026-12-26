@@ -826,6 +826,32 @@ func TestRenameIntoItself(t *testing.T) {
 	}
 }
 
+// TestRenameSamePathIsNoop 改名到自身是空操作：不开事务、不 bump 代次、不留空日志。
+func TestRenameSamePathIsNoop(t *testing.T) {
+	f, _ := mkfsMem(t, 256, FormatOptions{})
+	defer f.Close()
+	if err := f.WriteFile("/a.txt", []byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	gen := f.Super().Gen
+	if err := f.Rename("/a.txt", "/a.txt"); err != nil {
+		t.Fatalf("自身改名不应报错: %v", err)
+	}
+	if f.Super().Gen != gen {
+		t.Errorf("空操作改名 bump了代次: %d -> %d", gen, f.Super().Gen)
+	}
+	if err := f.Rename("/a.txt", "/./a.txt"); err != nil {
+		t.Fatalf("带点段的自身改名不应报错: %v", err)
+	}
+	if f.Super().Gen != gen {
+		t.Errorf("归一化后等价的自身改名 bump了代次: %d -> %d", gen, f.Super().Gen)
+	}
+	got, _ := f.ReadAll("/a.txt")
+	if string(got) != "x" {
+		t.Fatalf("内容被改动: %q", got)
+	}
+}
+
 // TestCommitFailureLeavesStateClean 空间不足导致提交失败后，内存树必须退回已提交状态。
 func TestCommitFailureLeavesStateClean(t *testing.T) {
 	f, _ := mkfsMem(t, 256, FormatOptions{})

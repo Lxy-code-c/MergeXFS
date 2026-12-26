@@ -258,6 +258,11 @@ func cleanSlashPath(p string) string {
 
 // Rename 重命名/移动。
 func (fs *FS) Rename(oldPath, newPath string) error {
+	// 同一路径改名是纯空操作：直接返回，不开事务、不写日志/超级块，
+	// 避免一次冗余 mv 也 bump 一代、留一条空事务日志。
+	if cleanSlashPath(oldPath) == cleanSlashPath(newPath) {
+		return nil
+	}
 	tx := fs.Begin()
 	defer func() {
 		if !tx.done {
