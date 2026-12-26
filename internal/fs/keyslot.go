@@ -72,6 +72,76 @@ func (s *Super) keyFromPass(pass string) (dek []byte, viaSlot bool, err error) {
 	return kek, false, nil
 }
 
+// recoverAlphabet 避开易混字符（0/O、1/I/L），恢复码方便手抄口述。
+const recoverAlphabet = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+
+// genRecoveryCode 生成 24 位恢复码。
+func genRecoveryCode() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	for i := range b {
+		b[i] = recoverAlphabet[int(b[i])%len(recoverAlphabet)]
+	}
+	return string(b), nil
+}
+
+// keyFromRecovery 用恢复码派生 KEK 打开恢复钥匙槽，拿回 DEK。
+func (s *Super) keyFromRecovery(code string) ([]byte, error) {
+	kek := disk.DeriveKey(code, s.Salt[:], int(s.KDFIter))
+	return unwrapKey(kek, s.RecoverNonce, s.RecoverWrapped)
+}
+
+// HasRecovery 报告是否已启用恢复钥匙槽。
+func (fs *FS) HasRecovery() bool { return fs.sup.Flags&FlagRecover != 0 }
+
+// SetupRecovery 生成恢复码并把 DEK 用恢复码派生的 KEK 再包一份存进超级块；
+// 返回的恢复码只在本次打印，卷上不落明文，丢了只能重新生成一份。
+func (fs *FS) SetupRecovery() (string, error) {
+	if !fs.sup.Encrypted() {
+		return "", fmt.Errorf("这个卷没有加密，没有恢复密钥可设")
+	}
+	if len(fs.vkey) != dekLen {
+		return "", fmt.Errorf("%w: 内存里没有数据密钥", ErrCorrupt)
+	}
+	code, err := genRecoveryCode()
+	if err != nil {
+		return "", err
+	}
+	kek := disk.DeriveKey(code, fs.sup.Salt[:], int(fs.sup.KDFIter))
+	nonce, wrapped, err := wrapKey(kek, fs.vkey)
+	if err != nil {
+		return "", err
+	}
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.ro {
+		return "", ErrReadOnly
+	}
+	fs.sup.RecoverNonce = nonce
+	fs.sup.RecoverWrapped = wrapped
+	fs.sup.Flags |= FlagRecover
+	fs.sup.Gen++
+	buf := fs.sup.encode()
+	if fs.sup.Gen%2 == 0 {
+		if err := fs.dev.WriteRaw(SuperB, buf); err != nil {
+			return "", err
+		}
+		if err := fs.dev.Sync(); err != nil {
+			return "", err
+		}
+		return code, fs.dev.WriteRaw(SuperA, buf)
+	}
+	if err := fs.dev.WriteRaw(SuperA, buf); err != nil {
+		return "", err
+	}
+	if err := fs.dev.Sync(); err != nil {
+		return "", err
+	}
+	return code, fs.dev.WriteRaw(SuperB, buf)
+}
+
 // Rekey 换口令：只重包钥匙槽，数据块一个都不动。
 //
 // 掉电窗口：两个超级块槽依次写，任一时刻至少有一个槽是完整可用的；
@@ -92,19 +162,19 @@ func (fs *FS) Rekey(newPass string) error {
 	if len(fs.vkey) != dekLen {
 		return fmt.Errorf("%w: 内存里没有数据密钥", ErrCorrupt)
 	}
-	var salt [16]byte
-	if _, err := rand.Read(salt[:]); err != nil {
-		return err
+	// 沿用本卷既有 salt 与迭代次数：恢复钥匙槽的 KEK 也是用这份 salt 派生的，
+	// 换口令若换 salt，旧恢复码就解不开恢复槽；DEK 没变，无需动恢复槽。
+	iter := int(fs.sup.KDFIter)
+	if iter == 0 {
+		iter = 120000
 	}
-	const iter = 120000
-	kek := disk.DeriveKey(newPass, salt[:], iter)
+	kek := disk.DeriveKey(newPass, fs.sup.Salt[:], iter)
 	nonce, wrapped, err := wrapKey(kek, fs.vkey)
 	if err != nil {
 		return err
 	}
 	// 老卷第一次换口令时顺便升级成 v2 钥匙槽（数据密钥不变，所以同样不用重写数据）。
-	fs.sup.Salt = salt
-	fs.sup.KDFIter = iter
+	fs.sup.KDFIter = uint32(iter)
 	fs.sup.KeyNonce = nonce
 	fs.sup.WrappedKey = wrapped
 	fs.sup.Flags |= FlagEncrypted | FlagKeySlot

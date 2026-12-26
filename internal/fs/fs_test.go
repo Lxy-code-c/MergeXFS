@@ -284,6 +284,76 @@ func TestEncryption(t *testing.T) {
 	}
 }
 
+func TestRecoveryKeySlot(t *testing.T) {
+	dev := disk.NewMemDevice(4096, nil)
+	fsx, err := Format(dev, FormatOptions{SizeBlocks: 4096, Passphrase: "correct horse"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("recovery slot secret 12345")
+	if err := fsx.WriteFile("/r.txt", secret); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsx.SetupRecovery(); err != nil {
+		t.Fatal(err)
+	}
+	fsx.Close()
+
+	// 正确口令仍能打开
+	f1, err := Open(dev, OpenOptions{Passphrase: "correct horse"})
+	if err != nil {
+		t.Fatalf("口令打开失败: %v", err)
+	}
+	code := mustRecoveryCode(t, f1)
+	f1.Close()
+
+	// 只给恢复码、不给口令，也能打开并解密
+	f2, err := Open(dev, OpenOptions{RecoverCode: code})
+	if err != nil {
+		t.Fatalf("恢复码打开失败: %v", err)
+	}
+	got, err := f2.ReadAll("/r.txt")
+	if err != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("恢复码解密读取失败: %v", err)
+	}
+	f2.Close()
+
+	// 错误恢复码必须拒绝
+	if _, err := Open(dev, OpenOptions{RecoverCode: "ZZZZZZZZZZZZZZZZZZZZZZZZ"}); err == nil {
+		t.Fatal("错误恢复码不应打开成功")
+	}
+	// 口令 + 错误恢复码：口令优先，应成功
+	f3, err := Open(dev, OpenOptions{Passphrase: "correct horse", RecoverCode: "bad"})
+	if err != nil {
+		t.Fatalf("口令优先于错误恢复码: %v", err)
+	}
+	// 换口令不动恢复槽：旧恢复码仍能打开
+	if err := f3.Rekey("brand-new-pass-99"); err != nil {
+		t.Fatal(err)
+	}
+	f3.Close()
+	f4, err := Open(dev, OpenOptions{RecoverCode: code})
+	if err != nil {
+		t.Fatalf("换口令后恢复码仍应可用: %v", err)
+	}
+	got, _ = f4.ReadAll("/r.txt")
+	if !bytes.Equal(got, secret) {
+		t.Fatal("换口令后恢复码解密读取失败")
+	}
+	f4.Close()
+}
+
+func mustRecoveryCode(t *testing.T, f *FS) string {
+	t.Helper()
+	// 直接从内部流程重跑一遍拿到码：SetupRecovery 已在前面执行过，这里再开一个新卷流程取码不便，
+	// 改为在测试卷上重新生成一次（覆盖恢复槽），返回新码。
+	code, err := f.SetupRecovery()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return code
+}
+
 func TestReplicaSelfHeal(t *testing.T) {
 	fsx, dev := mkfsMem(t, 8000, FormatOptions{Replicas: 2, Dedup: false, Compress: false})
 	defer fsx.Close()

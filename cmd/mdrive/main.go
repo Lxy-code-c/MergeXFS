@@ -53,6 +53,7 @@ const usage = `MergeDrive (mdrive) — 跨系统统一文件系统
   mdrive ui   <镜像> [--addr 127.0.0.1:8388] [--create --size 256M] [--no-open]   # 图形界面（不给镜像就用 ~/MergeDrive/studio.mxfs）
   mdrive apfs info|vols|ls|cat|extract|import|snaps <dmg|img|设备> …              # 读 Mac 的 APFS 盘（只读）
   mdrive rekey <镜像> --new-pass 新口令 [--pass 旧口令]
+  mdrive recover-setup <镜像>              # 生成恢复码（第二钥匙槽）；打开用 --recovery 恢复码 或 MDRIVE_RECOVERY
   mdrive harden <镜像>                     # 加密卷逐块换 nonce 盐（修老卷的 nonce 复用）
   mdrive grow <镜像> <新大小>
   mdrive export <镜像> <本地目录> [-f] [--keep-junk] [--portable] [--xattrs] [--times]
@@ -163,6 +164,8 @@ func main() {
 		err = cmdGrow(args)
 	case "rekey":
 		err = cmdRekey(args)
+	case "recover-setup":
+		err = withFS(args, cmdRecoverSetup)
 	case "harden":
 		err = withFS(args, cmdHarden)
 	case "usage":
@@ -386,6 +389,7 @@ func withFSOpts(args []string, opt fs.OpenOptions, fn func(f *fs.FS, rest []stri
 	}
 	path := args[0]
 	pass := os.Getenv("MDRIVE_PASS")
+	recover := os.Getenv("MDRIVE_RECOVERY")
 	ro := false
 	var rest []string
 	if opt.Passphrase != "" {
@@ -404,6 +408,14 @@ func withFSOpts(args []string, opt fs.OpenOptions, fn func(f *fs.FS, rest []stri
 			pass = strings.TrimPrefix(a, "--pass=")
 		case strings.HasPrefix(a, "-pass="):
 			pass = strings.TrimPrefix(a, "-pass=")
+		case a == "--recovery" || a == "-recovery":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--recovery 缺少恢复码")
+			}
+			recover = args[i+1]
+			i++
+		case strings.HasPrefix(a, "--recovery="):
+			recover = strings.TrimPrefix(a, "--recovery=")
 		case a == "--ro" || a == "-ro":
 			ro = true
 		default:
@@ -415,6 +427,7 @@ func withFSOpts(args []string, opt fs.OpenOptions, fn func(f *fs.FS, rest []stri
 		return fmt.Errorf("打开镜像 %s: %w", path, err)
 	}
 	opt.Passphrase = pass
+	opt.RecoverCode = recover
 	opt.ReadOnly = opt.ReadOnly || ro
 	f, err := fs.Open(dev, opt)
 	if err != nil {
@@ -1358,6 +1371,20 @@ func cmdRekey(args []string) error {
 		fmt.Printf("顺带升级：这个卷原来把口令派生值直接当数据密钥（v1），现在换成了钥匙槽（v2），以后换口令都是秒级。\n")
 	}
 	fmt.Printf("旧口令立刻失效，请用新口令打开。\n")
+	return nil
+}
+
+// cmdRecoverSetup 为加密卷生成恢复码（第二钥匙槽），打印给用户手抄保存。
+func cmdRecoverSetup(f *fs.FS, _ []string) error {
+	if !f.KeySlot() {
+		return fmt.Errorf("这个卷还不是钥匙槽格式，先 rekey 换一次口令再设恢复码")
+	}
+	code, err := f.SetupRecovery()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("恢复码已生成（请手抄/拍照保存，卷上不存明文）：\n\n  %s\n\n", code)
+	fmt.Printf("口令忘记时，用 `--recovery %s`（或环境变量 MDRIVE_RECOVERY）打开。\n", code)
 	return nil
 }
 

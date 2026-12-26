@@ -60,11 +60,15 @@ type Super struct {
 	// 换口令只重包这 32 字节，数据块一个都不用重写，也不会出现"重写到一半掉电"的半新半旧卷。
 	KeyNonce   [12]byte
 	WrappedKey [48]byte // 32 字节数据密钥 + 16 字节 GCM 认证标签
-	CRC        uint32
+	// 恢复钥匙槽（可选）：用恢复码派生的 KEK 再包一份 DEK。口令丢了可凭恢复码打开；
+	// 未启用时这段全零、FlagRecover 不置位，老版本照常只读打开。
+	RecoverNonce   [12]byte
+	RecoverWrapped [48]byte
+	CRC            uint32
 }
 
-// superEncLen 是被 CRC 保护、也需要整体存进日志的超级块长度（含 v2 钥匙槽尾巴）。
-const superEncLen = 208
+// superEncLen 是被 CRC 保护、也需要整体存进日志的超级块长度（含口令钥匙槽 + 恢复钥匙槽尾巴）。
+const superEncLen = 272
 
 const (
 	FlagEncrypted  uint32 = 1 << 0
@@ -74,10 +78,11 @@ const (
 	FlagCasefold   uint32 = 1 << 4 // 名字不区分大小写并按 NFD 比较（跨 macOS/Windows 友好）
 	FlagKeySlot    uint32 = 1 << 5 // 密钥槽（v2）：数据密钥由 KEK 包住，支持换口令
 	FlagMetaMirror uint32 = 1 << 6 // 树节点双份（成对分配，(2k,2k+1) 互为镜像），根/中间节点坏一个不丢卷
+	FlagRecover    uint32 = 1 << 7 // 恢复钥匙槽：恢复码也能解开 DEK
 )
 
 // allKnownFlags 是本实现认识的全部特性位；其余一律视为"新版本才有"。
-const allKnownFlags = FlagEncrypted | FlagCompress | FlagDedup | FlagReplicas | FlagCasefold | FlagKeySlot | FlagMetaMirror
+const allKnownFlags = FlagEncrypted | FlagCompress | FlagDedup | FlagReplicas | FlagCasefold | FlagKeySlot | FlagMetaMirror | FlagRecover
 
 func (s *Super) Encrypted() bool { return s.Flags&FlagEncrypted != 0 }
 
@@ -105,6 +110,11 @@ func (s *Super) encode() []byte {
 	copy(buf[156:204], s.WrappedKey[:])
 	crc2 := crc32.Checksum(buf[144:204], crc32.MakeTable(crc32.Castagnoli))
 	binary.BigEndian.PutUint32(buf[204:208], crc2)
+	// 恢复钥匙槽段（208 起），单独一段 CRC；未启用时全零，老版本不校验这段。
+	copy(buf[208:220], s.RecoverNonce[:])
+	copy(buf[220:268], s.RecoverWrapped[:])
+	crc3 := crc32.Checksum(buf[208:268], crc32.MakeTable(crc32.Castagnoli))
+	binary.BigEndian.PutUint32(buf[268:272], crc3)
 	return buf
 }
 
@@ -182,6 +192,13 @@ func decodeSuper(buf []byte) (*Super, error) {
 			return nil, fmt.Errorf("%w: 钥匙槽校验失败", ErrCorrupt)
 		}
 	}
+	copy(s.RecoverNonce[:], buf[208:220])
+	copy(s.RecoverWrapped[:], buf[220:268])
+	if s.Flags&FlagRecover != 0 {
+		if crc32.Checksum(buf[208:268], crc32.MakeTable(crc32.Castagnoli)) != binary.BigEndian.Uint32(buf[268:272]) {
+			return nil, fmt.Errorf("%w: 恢复钥匙槽校验失败", ErrCorrupt)
+		}
+	}
 	return s, nil
 }
 
@@ -198,8 +215,8 @@ var JournalMagic = [8]byte{'M', 'X', 'F', 'S', 'J', 'R', 'N', '1'}
 // 日志块只保存"最后一次提交想写进的超级块"。提交顺序是：数据块 → 日志 → 超级块。
 // 掉电落在日志和超级块之间时，下次打开看到 journal.Gen == sup.Gen+1，直接把日志里的
 // 超级块补上（roll forward）；落后或损坏的日志一律忽略，以超级块为准。
-const journalCRC = 224 // v2：日志里放完整的 208 字节超级块（含钥匙槽）
-const journalHead = 228
+const journalCRC = 16 + superEncLen // v2：日志里放完整超级块（含口令槽 + 恢复槽）
+const journalHead = journalCRC + 4
 const journalCRCV1 = 160 // v1 老日志只放 144 字节
 const journalHeadV1 = 164
 

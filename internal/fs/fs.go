@@ -224,7 +224,8 @@ func (fs *FS) rebuildFree() {
 
 // OpenOptions 是挂载参数。
 type OpenOptions struct {
-	Passphrase string
+	Passphrase  string
+	RecoverCode string
 	ReadOnly   bool
 	// RecoverRoot 允许在"当前根节点不可读"时回退到上一代次的树（fsck --repair 用）。
 	// 只对单次显式请求生效：默认打开时的行为保持"坏就报错"，不偷偷用一个旧代次冒充当前卷。
@@ -245,10 +246,20 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 		return nil, fmt.Errorf("%w: 块大小 %d 不受支持", ErrCorrupt, sup.BlockSize)
 	}
 	if sup.Encrypted() {
-		if opt.Passphrase == "" {
+		if opt.Passphrase == "" && opt.RecoverCode == "" {
 			return nil, ErrEncrypted
 		}
-		key, _, err := sup.keyFromPass(opt.Passphrase)
+		var key []byte
+		var err error
+		if opt.Passphrase != "" {
+			key, _, err = sup.keyFromPass(opt.Passphrase)
+		}
+		if err != nil || opt.Passphrase == "" {
+			if opt.RecoverCode != "" {
+				// 口令打不开（或没给口令）时再试恢复码；两路都失败才报口令错误。
+				key, err = sup.keyFromRecovery(opt.RecoverCode)
+			}
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w（也可能是镜像损坏）: 根节点无法解密", ErrBadPass)
 		}

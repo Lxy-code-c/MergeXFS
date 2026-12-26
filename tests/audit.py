@@ -591,6 +591,24 @@ def _():
         assert err_has(q, "口令"), q.stderr.decode()
 
 
+@case("pass", "恢复码可打开加密卷；错恢复码拒绝；口令优先")
+def _():
+    import re
+    p = os.path.join(WORK, "rec.mxfs")
+    mx("mkfs", p, "--size", "8M", "--pass", "正确的口令123")
+    mx("put", p, wf("r.bin", b"recsecret"), "/s", "--pass", "正确的口令123")
+    out = mx("recover-setup", p, "--pass", "正确的口令123").stdout.decode()
+    m = re.search(r"\b([A-Z0-9]{24})\b", out)
+    assert m, out
+    code = m.group(1)
+    # 只给恢复码
+    assert b"recsecret" in mx("cat", p, "/s", "--recovery", code).stdout
+    # 错口令 + 对恢复码：回退到恢复码
+    assert b"recsecret" in mx("cat", p, "/s", "--pass", "错口令", "--recovery", code).stdout
+    # 错恢复码拒绝
+    mx("cat", p, "/s", "--recovery", "Z" * 24, ok=False)
+
+
 # ---------------- 锁 ----------------
 @case("lock", "同一镜像被占时第二个进程排队或报明确错误")
 def _():
