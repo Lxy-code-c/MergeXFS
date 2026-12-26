@@ -144,11 +144,18 @@ func (fs *FS) Fsck(repair bool) (*FsckReport, error) {
 				if err := fs.dev.ReadBlock(e.Phys[i], payload); err != nil {
 					msg := fmt.Sprintf("extent ino=%d chunk=%d 副本%d 读失败: %v", k.Ino(), k.Arg(), i, err)
 					badBlks = append(badBlks, badBlk{ino: k.Ino(), chunk: k.Arg(), e: *e, replica: i, err: err.Error(), msg: msg})
+					healed := false
 					if repair && e.Nrep == 2 && i == 0 {
 						if _, herr := tx.readBlockWithHeal(e, 0); herr == nil {
 							rep.Repaired++
 							rep.Notes = append(rep.Notes, fmt.Sprintf("extent ino=%d chunk=%d 主副本损坏，已用副本修复（数据无丢失）", k.Ino(), k.Arg()))
-							continue
+							healed = true
+						}
+					}
+					if repair && !healed {
+						// 救不回来的坏块登记进持久化坏块表，后续分配不再挑它。
+						if merr := fs.markBadLocked(e.Phys[i]); merr == nil {
+							rep.Notes = append(rep.Notes, fmt.Sprintf("块 %d 已登记为坏块，后续不再分配", e.Phys[i]))
 						}
 					}
 					rep.Errors = append(rep.Errors, msg)

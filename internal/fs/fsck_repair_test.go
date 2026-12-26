@@ -166,6 +166,17 @@ func TestFsckRepairsCorruptDataBlock(t *testing.T) {
 	if rep.Repaired == 0 || len(rep.Notes) == 0 {
 		t.Fatalf("应记录修复项与代价说明: %+v", rep)
 	}
+	// 救不回来的单副本坏块应登记进持久化坏块表
+	registered := f.BadBlockList()
+	found := false
+	for _, b := range registered {
+		if b == ei.Phys[0] {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("坏块 %d 未登记，登记表: %v", ei.Phys[0], registered)
+	}
 	got, err := f.ReadAll("/bad")
 	if err != nil {
 		t.Fatalf("修完应能读: %v", err)

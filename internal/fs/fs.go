@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,9 @@ type FS struct {
 	// 当前写事务分配出去的块。事务失败/放弃时统一退回空闲表，
 	// 否则一次写爆盘的失败操作会永久占住这些块（直到下次 GC）。
 	curAlloc []uint64
+
+	// bad 是持久化坏块登记表：这些块在打开时就标记占用，分配器永不挑选。
+	bad map[uint64]bool
 
 	// pins 是活跃 SnapReader 钉住的物理块（块号 → 引用计数）。
 	// GC 的 mark 阶段必须把它们当活块，否则"定格读取"会在下载中途被新数据覆盖。
@@ -207,6 +211,68 @@ func (fs *FS) releaseBlock(b uint64) {
 	fs.free = append(fs.free, b)
 }
 
+// BadBlockList 返回已登记坏块号的升序副本。
+func (fs *FS) BadBlockList() []uint64 {
+	out := make([]uint64, 0, len(fs.bad))
+	for b := range fs.bad {
+		out = append(out, b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// MarkBad 把块号登记进持久化坏块表并标记占用，分配器之后不再挑选；重复登记幂等。
+// 单副本坏块内容救不回来，这里只保证不把坏块再分出去，不搬移 extent。
+func (fs *FS) MarkBad(blocks ...uint64) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	return fs.markBadLocked(blocks...)
+}
+
+// markBadLocked 调用方必须已持有 fs.mu（写事务内复用，避免自死锁）。
+func (fs *FS) markBadLocked(blocks ...uint64) error {
+	if fs.ro {
+		return ErrReadOnly
+	}
+	if fs.bad == nil {
+		fs.bad = map[uint64]bool{}
+	}
+	changed := false
+	for _, b := range blocks {
+		if b < DataStart || b >= fs.sup.TotalBlocks || fs.bad[b] {
+			continue
+		}
+		if len(fs.sup.BadBlocks) >= maxBadBlocks {
+			return fmt.Errorf("坏块表已满（上限 %d 块）", maxBadBlocks)
+		}
+		fs.sup.BadBlocks = append(fs.sup.BadBlocks, b)
+		fs.bad[b] = true
+		fs.used.set(b)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	fs.sup.Gen++
+	buf := fs.sup.encode()
+	if fs.sup.Gen%2 == 0 {
+		if err := fs.dev.WriteRaw(SuperB, buf); err != nil {
+			return err
+		}
+		if err := fs.dev.Sync(); err != nil {
+			return err
+		}
+		return fs.dev.WriteRaw(SuperA, buf)
+	}
+	if err := fs.dev.WriteRaw(SuperA, buf); err != nil {
+		return err
+	}
+	if err := fs.dev.Sync(); err != nil {
+		return err
+	}
+	return fs.dev.WriteRaw(SuperB, buf)
+}
+
 func (fs *FS) rebuildFree() {
 	fs.allocMu.Lock()
 	defer fs.allocMu.Unlock()
@@ -331,6 +397,14 @@ func Open(dev disk.BlockIO, opt OpenOptions) (*FS, error) {
 	fs.markUsed(SuperA)
 	fs.markUsed(SuperB)
 	fs.markUsed(Reserved)
+	// 持久化坏块：打开即标记占用，分配器永不挑选。
+	fs.bad = make(map[uint64]bool)
+	for _, b := range fs.sup.BadBlocks {
+		if b >= DataStart && b < fs.sup.TotalBlocks {
+			fs.bad[b] = true
+			fs.used.set(b)
+		}
+	}
 	if err := fs.markReachable(); err != nil {
 		return nil, err
 	}

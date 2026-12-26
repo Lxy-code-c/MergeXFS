@@ -46,6 +46,7 @@ const usage = `MergeDrive (mdrive) — 跨系统统一文件系统
   mdrive fsck <镜像> [--repair]
   mdrive gc   <镜像>
   mdrive scrub <镜像>                      # 只读巡检：逐块核对校验和，列出坏块
+  mdrive badblocks <镜像>                   # 列出已登记、不再分配的坏块
   mdrive snap <镜像> create <名称> | list | rm <id> | keep <n> | rollback <id>
   mdrive find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]   # 卷里按名字找
   mdrive diff <镜像> <快照 id> [-q]        # 快照和现在比：新增/删除/修改
@@ -152,6 +153,8 @@ func main() {
 		}
 	case "scrub":
 		err = withFS(args, cmdScrub)
+	case "badblocks":
+		err = withFS(args, cmdBadBlocks)
 	case "gc":
 		err = withFS(args, cmdGc)
 	case "snap":
@@ -1222,6 +1225,20 @@ func cmdScrub(f *fs.FS, args []string) error {
 		fmt.Printf("    - %s\n", e)
 	}
 	return fmt.Errorf("巡检发现 %d 个问题", len(rep.Errors))
+}
+
+// cmdBadBlocks 列出持久化坏块登记表里的块号。
+func cmdBadBlocks(f *fs.FS, _ []string) error {
+	bb := f.BadBlockList()
+	if len(bb) == 0 {
+		fmt.Println("坏块表为空：没有被登记的坏块")
+		return nil
+	}
+	fmt.Printf("已登记坏块 %d 个（这些块不再参与分配）:\n", len(bb))
+	for _, b := range bb {
+		fmt.Printf("  块 %d\n", b)
+	}
+	return nil
 }
 
 func cmdGc(f *fs.FS, args []string) error {

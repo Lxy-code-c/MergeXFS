@@ -591,6 +591,14 @@ def _():
         assert err_has(q, "口令"), q.stderr.decode()
 
 
+@case("fsck", "badblocks 命令：健康卷坏块表为空")
+def _():
+    p = img("bb.mxfs")
+    mx("put", p, wf("bb.bin", b"x"), "/f")
+    out = mx("badblocks", p).stdout.decode()
+    assert "坏块表为空" in out, out
+
+
 @case("pass", "恢复码可打开加密卷；错恢复码拒绝；口令优先")
 def _():
     import re

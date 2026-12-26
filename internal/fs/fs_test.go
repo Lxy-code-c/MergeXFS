@@ -354,6 +354,54 @@ func mustRecoveryCode(t *testing.T, f *FS) string {
 	return code
 }
 
+func TestBadBlockRegistry(t *testing.T) {
+	f, dev := mkfsMem(t, 512, FormatOptions{})
+	body := bytes.Repeat([]byte("B"), 3000)
+	if err := f.WriteFile("/x", body); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := f.Stat("/x")
+	rtx := f.BeginRead()
+	ei, ok, err := rtx.ExtentAt(in.Ino, 0)
+	rtx.Abort()
+	if err != nil || !ok {
+		t.Fatalf("取 extent 失败: %v", err)
+	}
+	bad := ei.Phys[0]
+
+	if err := f.MarkBad(bad); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.MarkBad(bad); err != nil { // 幂等
+		t.Fatal(err)
+	}
+	f.Close()
+
+	// 重开后坏块登记表仍然在
+	f2, err := Open(dev, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f2.Close()
+	bb := f2.BadBlockList()
+	if len(bb) != 1 || bb[0] != bad {
+		t.Fatalf("坏块表未持久化: %v", bb)
+	}
+	// 坏块被标记占用，分配器不应挑它：再写一个文件，逐个新分配块核对
+	if err := f2.WriteFile("/y", bytes.Repeat([]byte("Y"), 3000)); err != nil {
+		t.Fatal(err)
+	}
+	in2, _ := f2.Stat("/y")
+	rtx2 := f2.BeginRead()
+	ei2, _, _ := rtx2.ExtentAt(in2.Ino, 0)
+	rtx2.Abort()
+	for _, b := range ei2.Phys {
+		if b == bad {
+			t.Fatal("坏块被重新分配了")
+		}
+	}
+}
+
 func TestReplicaSelfHeal(t *testing.T) {
 	fsx, dev := mkfsMem(t, 8000, FormatOptions{Replicas: 2, Dedup: false, Compress: false})
 	defer fsx.Close()

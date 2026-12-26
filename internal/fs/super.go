@@ -64,11 +64,17 @@ type Super struct {
 	// 未启用时这段全零、FlagRecover 不置位，老版本照常只读打开。
 	RecoverNonce   [12]byte
 	RecoverWrapped [48]byte
-	CRC            uint32
+	// BadBlocks 是持久化坏块登记表：这些块不再参与分配。单副本坏块内容救不回来，
+	// 登记只保证不把它再分出去，extent 仍指向旧块（读取按既有路径报错）。
+	BadBlocks []uint64
+	CRC       uint32
 }
 
-// superEncLen 是被 CRC 保护、也需要整体存进日志的超级块长度（含口令钥匙槽 + 恢复钥匙槽尾巴）。
-const superEncLen = 272
+// maxBadBlocks 是超级块里能登记的坏块上限，超出部分留给下一轮 gc/巡检。
+const maxBadBlocks = 256
+
+// superEncLen 是被 CRC 保护、也需要整体存进日志的超级块长度（口令槽 + 恢复槽 + 坏块表段）。
+const superEncLen = 272 + 2 + maxBadBlocks*9 + 4
 
 const (
 	FlagEncrypted  uint32 = 1 << 0
@@ -85,6 +91,35 @@ const (
 const allKnownFlags = FlagEncrypted | FlagCompress | FlagDedup | FlagReplicas | FlagCasefold | FlagKeySlot | FlagMetaMirror | FlagRecover
 
 func (s *Super) Encrypted() bool { return s.Flags&FlagEncrypted != 0 }
+
+func putUvarint(b []byte, v uint64) int {
+	i := 0
+	for v >= 0x80 {
+		b[i] = byte(v) | 0x80
+		v >>= 7
+		i++
+	}
+	b[i] = byte(v)
+	return i + 1
+}
+
+func readUvarint(b []byte, off int) (uint64, int, error) {
+	var v uint64
+	for shift := uint(0); ; shift += 7 {
+		if off >= len(b) {
+			return 0, 0, ErrCorrupt
+		}
+		c := b[off]
+		off++
+		v |= uint64(c&0x7f) << shift
+		if c < 0x80 {
+			return v, off, nil
+		}
+		if shift >= 63 {
+			return 0, 0, ErrCorrupt
+		}
+	}
+}
 
 func (s *Super) encode() []byte {
 	buf := make([]byte, disk.BlockSize)
@@ -115,6 +150,19 @@ func (s *Super) encode() []byte {
 	copy(buf[220:268], s.RecoverWrapped[:])
 	crc3 := crc32.Checksum(buf[208:268], crc32.MakeTable(crc32.Castagnoli))
 	binary.BigEndian.PutUint32(buf[268:272], crc3)
+	// 坏块表段（272 起）：u16 条数 + 变长 u64 数组，末尾独立 CRC4。
+	n := len(s.BadBlocks)
+	if n > maxBadBlocks {
+		n = maxBadBlocks
+	}
+	off := 272
+	binary.BigEndian.PutUint16(buf[off:off+2], uint16(n))
+	off += 2
+	for _, v := range s.BadBlocks[:n] {
+		off += putUvarint(buf[off:], v)
+	}
+	crc4 := crc32.Checksum(buf[272:off], crc32.MakeTable(crc32.Castagnoli))
+	binary.BigEndian.PutUint32(buf[off:off+4], crc4)
 	return buf
 }
 
@@ -198,6 +246,25 @@ func decodeSuper(buf []byte) (*Super, error) {
 		if crc32.Checksum(buf[208:268], crc32.MakeTable(crc32.Castagnoli)) != binary.BigEndian.Uint32(buf[268:272]) {
 			return nil, fmt.Errorf("%w: 恢复钥匙槽校验失败", ErrCorrupt)
 		}
+	}
+	// 坏块表段：条数 + 变长数组，CRC4 校验；老卷这段全零。
+	off := 272
+	cnt := int(binary.BigEndian.Uint16(buf[off : off+2]))
+	off += 2
+	if cnt > maxBadBlocks {
+		return nil, fmt.Errorf("%w: 坏块表条数异常", ErrCorrupt)
+	}
+	s.BadBlocks = s.BadBlocks[:0]
+	for i := 0; i < cnt; i++ {
+		v, n, err := readUvarint(buf, off)
+		if err != nil {
+			return nil, fmt.Errorf("%w: 坏块表解码失败", ErrCorrupt)
+		}
+		off = n
+		s.BadBlocks = append(s.BadBlocks, v)
+	}
+	if crc32.Checksum(buf[272:off], crc32.MakeTable(crc32.Castagnoli)) != binary.BigEndian.Uint32(buf[off:off+4]) {
+		return nil, fmt.Errorf("%w: 坏块表校验失败", ErrCorrupt)
 	}
 	return s, nil
 }
