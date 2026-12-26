@@ -354,6 +354,46 @@ func mustRecoveryCode(t *testing.T, f *FS) string {
 	return code
 }
 
+func TestSnapshotUsage(t *testing.T) {
+	fsx, dev := mkfsMem(t, 8000, FormatOptions{})
+	defer fsx.Close()
+
+	v1 := bytes.Repeat([]byte("version-one"), 3000)
+	if err := fsx.WriteFile("/data", v1); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := fsx.Snapshot("v1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := bytes.Repeat([]byte("version-two"), 3000)
+	if err := fsx.WriteFile("/data", v2); err != nil {
+		t.Fatal(err)
+	}
+	total, unique, err := fsx.SnapshotUsage(snap.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total < 1 {
+		t.Fatal("快照至少引用 1 个数据块")
+	}
+	if unique < 1 {
+		t.Fatal("覆盖写后旧块应被快照单独保住，unique 至少 1")
+	}
+	// 不存在的快照必须报错
+	if _, _, err := fsx.SnapshotUsage(999); err == nil {
+		t.Fatal("不存在的快照应报错")
+	}
+	// 重开后统计仍成立
+	fsx.Close()
+	f2 := reopen(t, dev, "")
+	defer f2.Close()
+	total2, unique2, err := f2.SnapshotUsage(snap.ID)
+	if err != nil || total2 != total || unique2 != unique {
+		t.Fatalf("重开后统计变化: %d/%d vs %d/%d, err=%v", total, unique, total2, unique2, err)
+	}
+}
+
 func TestBadBlockRegistry(t *testing.T) {
 	f, dev := mkfsMem(t, 512, FormatOptions{})
 	body := bytes.Repeat([]byte("B"), 3000)

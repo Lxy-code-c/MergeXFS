@@ -492,6 +492,17 @@ def _():
     mx("snap", p, "keep", "-1", ok=False)
 
 
+@case("snap", "snap usage 统计引用块与独有块；不存在 id 报错")
+def _():
+    p = img("su.mxfs")
+    mx("put", p, wf("su1.bin", b"x" * 3000), "/f")
+    mx("snap", p, "create", "v1")
+    mx("put", p, wf("su2.bin", b"y" * 3000), "/f")
+    out = mx("snap", p, "usage", "1").stdout.decode()
+    assert "块" in out and "单独保住" in out, out
+    mx("snap", p, "usage", "99", ok=False)
+
+
 @case("grow", "只能变大、不能缩小、非块对齐自动取整")
 def _():
     p = img("g.mxfs", size="8M")

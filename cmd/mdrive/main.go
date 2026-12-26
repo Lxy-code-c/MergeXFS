@@ -1316,6 +1316,18 @@ func cmdSnap(f *fs.FS, args []string) error {
 			fmt.Printf("已删除旧快照 %v，保留最新 %d 个\n", removed, n)
 		}
 		return nil
+	case "usage":
+		if len(args) < 2 {
+			return fmt.Errorf("用法: mdrive snap usage <id>")
+		}
+		id, _ := strconv.ParseUint(args[1], 10, 64)
+		total, unique, err := f.SnapshotUsage(id)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("快照 #%d: 引用 %d 块（%s），其中单独保住 %d 块（%s，删除快照后 GC 可收回）\n",
+			id, total, humanBytes(int64(total)*disk.BlockSize), unique, humanBytes(int64(unique)*disk.BlockSize))
+		return nil
 	case "rollback":
 		if len(args) < 2 {
 			return fmt.Errorf("用法: mdrive snap rollback <id>")

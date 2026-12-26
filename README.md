@@ -8,7 +8,7 @@
 
 **一个"格式只有一份、系统随便换"的现代文件系统：写时复制 B+ 树 + 块级去重 + 透明压缩 + 端到端校验 + 双副本自愈 + O(1) 快照 + 全盘加密 + 在线扩容 + 事务日志，Linux / macOS / Windows 同一套格式、同一套实现。**
 
-- 代码量：约 13.9k 行 Go（核心 3 个包 6.8k + APFS 只读层 2.7k + 命令行/WebDAV/FUSE/图形界面适配层 4.4k）+ 约 1.1k 行内嵌前端，142 个测试用例 + 12 步端到端演练 + 111 项行为审计 + 随机压测 + kill -9 断电演练；除 FUSE 适配层与 APFS 解析（第三方 B 树结构体 + 纯 Go 的 LZFSE 解码）外没有外部依赖
+- 代码量：约 13.9k 行 Go（核心 3 个包 6.8k + APFS 只读层 2.7k + 命令行/WebDAV/FUSE/图形界面适配层 4.4k）+ 约 1.1k 行内嵌前端，143 个测试用例 + 12 步端到端演练 + 112 项行为审计 + 随机压测 + kill -9 断电演练；除 FUSE 适配层与 APFS 解析（第三方 B 树结构体 + 纯 Go 的 LZFSE 解码）外没有外部依赖
 - **能读 Mac 的 APFS 盘**：`mdrive apfs info|ls|cat|extract|import|snaps <dmg|img|设备>`，纯 Go、只读、不写回源盘；Studio 里也有一个「外接磁盘」面板，点一下就浏览、单个文件一键导入（见 [docs/APFS.md](docs/APFS.md)）
 - **自带图形界面**：`mdrive ui` 直接在浏览器里开一个文件管理器（虚拟滚动列表、多选批量、整卷搜索、大文件断点续传、预览、快照、体检、扩容、APFS 面板都在里面），界面用 `go:embed` 打进二进制，不联网、不装 Electron、不引 CDN，拷到 U 盘就能用；**Windows 上双击 `MergeDrive-Studio.exe` 就开**——GUI 子系统、带图标、不弹黑窗（不给镜像会自动用 `~/MergeDrive/studio.mxfs`，界面里「⏻ 退出 Studio」安全关卷）
 - 实测：顺序写 21–51 MiB/s、顺序读 285–773 MiB/s、文本压缩 48.8×、删除 6 MiB 后 GC 回收 6.3 MiB
@@ -253,7 +253,7 @@ go test ./internal/fs -v      # 文件语义 / 压缩 / 去重 / 快照 / 加密
 ./tests/crash.sh              # 每轮写到一半 kill -9，验证重开/内容/体检三件事
 make crash ROUNDS=30          # 同上，轮数可调
 make stress SEED=3 STEPS=200  # 随机压测：随机 put/cp/cp -r/rm/mv，收尾导出整卷逐字节比对
-make audit                    # 全量行为审计：111 项异常路径 + 坏镜像 + 边界参数，一次报全部问题
+make audit                    # 全量行为审计：112 项异常路径 + 坏镜像 + 边界参数，一次报全部问题
 ./examples/tour.sh            # 五分钟体验脚本（演示 + 讲解）
 ```
 

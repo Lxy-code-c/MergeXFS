@@ -99,6 +99,65 @@ func (fs *FS) Snapshots() ([]*Snapshot, error) {
 	return tx.snapshots()
 }
 
+// collectExtentBlocks 把一棵树里所有 extent 引用的去重物理块收进 set。
+func collectExtentBlocks(tr *btree.Tree, set map[uint64]bool) error {
+	return tr.ScanAll(func(k btree.Key, v []byte) bool {
+		if k.Type() != btree.TExtent {
+			return true
+		}
+		e, err := decodeExtent(v)
+		if err != nil {
+			return true
+		}
+		for i := 0; i < int(e.Nrep) && i < 2; i++ {
+			if e.Phys[i] != 0 {
+				set[e.Phys[i]] = true
+			}
+		}
+		return true
+	})
+}
+
+// SnapshotUsage 统计快照占用：total 是快照树引用的去重数据块，
+// unique 是其中当前树已不再引用、被这份快照单独保住的块（删掉快照后 GC 才能收回）。
+func (fs *FS) SnapshotUsage(id uint64) (total, unique uint64, err error) {
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	snaps, err := tx.snapshots()
+	if err != nil {
+		return 0, 0, err
+	}
+	var target *Snapshot
+	for _, s := range snaps {
+		if s.ID == id {
+			target = s
+			break
+		}
+	}
+	if target == nil {
+		return 0, 0, fmt.Errorf("快照 #%d 不存在（用 mdrive snap <镜像> list 看现有编号）", id)
+	}
+	snapTree, err := btree.Open(fs, target.Root)
+	if err != nil {
+		return 0, 0, err
+	}
+	snapSet := map[uint64]bool{}
+	if err := collectExtentBlocks(snapTree, snapSet); err != nil {
+		return 0, 0, err
+	}
+	curSet := map[uint64]bool{}
+	if err := collectExtentBlocks(fs.tree, curSet); err != nil {
+		return 0, 0, err
+	}
+	total = uint64(len(snapSet))
+	for b := range snapSet {
+		if !curSet[b] {
+			unique++
+		}
+	}
+	return total, unique, nil
+}
+
 // DeleteSnapshot 删除快照（空间在 GC 后回收）。
 func (fs *FS) DeleteSnapshot(id uint64) error {
 	tx := fs.Begin()
