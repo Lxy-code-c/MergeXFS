@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"strings"
 	"time"
 
 	"mergedrive/internal/disk"
@@ -72,6 +73,15 @@ type Super struct {
 
 // maxBadBlocks 是超级块里能登记的坏块上限，超出部分留给下一轮 gc/巡检。
 const maxBadBlocks = 256
+
+// maxKDFIter 是能接受的 PBKDF2 迭代次数上限。
+//
+// 这个数来自盘上的超级块，属于不可信输入：mkfs 写的是 300000，放宽到 500 万
+// 已经足够覆盖以后调高迭代的需求；不设上限的话，一个精心构造的镜像把这里写成
+// 0xFFFFFFFF，打开时就要在 PBKDF2 里空转约 4 亿次 HMAC（实测 4000 万次已卡 15 秒
+// 以上，4.29e9 次约 25 分钟），GUI 与 fsck 都会看着像死了 —— 拿镜像当武器就能
+// 白耗一台机器的一个核。所以解超级块时直接判损坏，而不是硬跑下去。
+const maxKDFIter = 5_000_000
 
 // superEncLen 是被 CRC 保护、也需要整体存进日志的超级块长度（口令槽 + 恢复槽 + 坏块表段）。
 const superEncLen = 272 + 2 + maxBadBlocks*9 + 4
@@ -201,6 +211,9 @@ func decodeSuperFields(buf []byte) (*Super, error) {
 	s.NextIno = binary.BigEndian.Uint64(buf[48:56])
 	s.Flags = binary.BigEndian.Uint32(buf[56:60])
 	s.KDFIter = binary.BigEndian.Uint32(buf[60:64])
+	if s.KDFIter > maxKDFIter {
+		return nil, fmt.Errorf("%w: KDF 迭代次数异常（%d，上限 %d）—— 镜像可能是伪造或已损坏", ErrCorrupt, s.KDFIter, maxKDFIter)
+	}
 	copy(s.Salt[:], buf[64:80])
 	copy(s.UUID[:], buf[80:96])
 	s.CreatedAt = int64(binary.BigEndian.Uint64(buf[96:104]))
@@ -229,6 +242,9 @@ func decodeSuper(buf []byte) (*Super, error) {
 	s.NextIno = binary.BigEndian.Uint64(buf[48:56])
 	s.Flags = binary.BigEndian.Uint32(buf[56:60])
 	s.KDFIter = binary.BigEndian.Uint32(buf[60:64])
+	if s.KDFIter > maxKDFIter {
+		return nil, fmt.Errorf("%w: KDF 迭代次数异常（%d，上限 %d）—— 镜像可能是伪造或已损坏", ErrCorrupt, s.KDFIter, maxKDFIter)
+	}
 	copy(s.Salt[:], buf[64:80])
 	copy(s.UUID[:], buf[80:96])
 	s.CreatedAt = int64(binary.BigEndian.Uint64(buf[96:104]))
@@ -332,13 +348,18 @@ func (fs *FS) readJournal() (*Super, error) {
 
 func (fs *FS) readSuper() (*Super, error) {
 	var best *Super
+	var lastErr error
 	buf := make([]byte, disk.BlockSize)
 	for _, slot := range []uint64{SuperA, SuperB} {
 		if err := fs.dev.ReadRaw(slot, buf); err != nil {
+			lastErr = err
 			continue
 		}
 		s, err := decodeSuper(buf)
 		if err != nil {
+			// 留一份最近的原因："两个超级块都不可用"这种笼统话没法判断
+			// 到底是口令不对、镜像损坏，还是被伪造的迭代次数挡住了。
+			lastErr = err
 			continue
 		}
 		if best == nil || s.Gen > best.Gen {
@@ -346,6 +367,11 @@ func (fs *FS) readSuper() (*Super, error) {
 		}
 	}
 	if best == nil {
+		if lastErr != nil {
+			// 去掉内层重复的 "文件系统损坏: " 前缀，免得输出里出现两遍
+			why := strings.TrimPrefix(lastErr.Error(), ErrCorrupt.Error()+": ")
+			return nil, fmt.Errorf("%w: 两个超级块都不可用（最近一次失败原因：%s）", ErrCorrupt, why)
+		}
 		return nil, fmt.Errorf("%w: 两个超级块都不可用", ErrCorrupt)
 	}
 	return best, nil

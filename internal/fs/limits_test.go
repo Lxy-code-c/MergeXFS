@@ -2,8 +2,10 @@ package fs
 
 import (
 	"bytes"
+	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"mergedrive/internal/disk"
 )
@@ -160,5 +162,46 @@ func TestUnknownFlagsReadOnly(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "不认识的特性位") {
 		t.Fatalf("只读原因不清楚: %v", err)
+	}
+}
+
+// TestKDFIterUpperBound 超级块里的 KDF 迭代次数是不可信输入：
+// 一个伪造镜像把它写成 0xFFFFFFFF，打开时就要空转约 4 亿次 PBKDF2 HMAC
+// （实测 4000 万次已卡 15 秒以上），等于拿一个镜像当武器白耗一个核。
+// 解超级块时必须直接判损坏，而不是老老实实跑下去。
+func TestKDFIterUpperBound(t *testing.T) {
+	// 先构造一份"迭代次数被改成天文数字"的超级块，确认解码层直接拒
+	bad := &Super{Magic: [8]byte{'M', 'X', 'F', 'S', '0', '0', '0', '1'}, Version: 2, BlockSize: disk.BlockSize, TotalBlocks: 256, KDFIter: 0xFFFFFFFF}
+	raw := bad.encode()
+	if _, err := decodeSuper(raw); err == nil {
+		t.Fatal("KDFIter 超上限时 decodeSuper 应当报损坏")
+	} else if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("应当是 ErrCorrupt，实际 %v", err)
+	}
+	// 边界：正好等于上限要放行，上限 +1 要拒
+	ok := &Super{Magic: bad.Magic, Version: 2, BlockSize: disk.BlockSize, TotalBlocks: 256, KDFIter: maxKDFIter}
+	if _, err := decodeSuper(ok.encode()); err != nil {
+		t.Fatalf("迭代次数正好等于上限时不该报错: %v", err)
+	}
+	over := &Super{Magic: bad.Magic, Version: 2, BlockSize: disk.BlockSize, TotalBlocks: 256, KDFIter: maxKDFIter + 1}
+	if _, err := decodeSuper(over.encode()); err == nil {
+		t.Fatal("上限 +1 应当被拒")
+	}
+
+	// 再验证打开路径：真卷被改成天文数字后，Open 必须毫秒级失败，不能空转
+	f, dev := mkfsMem(t, 256, FormatOptions{Passphrase: "testpass123"})
+	f.sup.KDFIter = 0xFFFFFFFF
+	if err := f.writeSuper(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := Open(dev, OpenOptions{Passphrase: "testpass123"}); err == nil {
+		t.Fatal("迭代次数异常的镜像不该打开成功")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("应当在毫秒级就失败，实际花了 %v", d)
 	}
 }
