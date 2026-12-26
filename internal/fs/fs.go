@@ -892,6 +892,25 @@ func (fs *FS) Statfs() (total, used, free uint64) {
 	return total, used, total - used
 }
 
+// Sync 把底层设备缓冲刷到磁盘。FUSE 的 flush/fsync 与显式落盘都走这里。
+func (fs *FS) Sync() error {
+	return fs.dev.Sync()
+}
+
+// InodeCount 返回卷里当前在用的 inode 数（文件 + 目录 + 软链）。
+func (fs *FS) InodeCount() uint64 {
+	tx := fs.BeginRead()
+	defer tx.Abort()
+	var n uint64
+	_ = fs.tree.ScanAll(func(k btree.Key, _ []byte) bool {
+		if k.Type() == 0x01 {
+			n++
+		}
+		return true
+	})
+	return n
+}
+
 // Encrypted 表示这个卷是否加密。
 func (fs *FS) Encrypted() bool { return fs.sup.Encrypted() }
 

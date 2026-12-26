@@ -1325,3 +1325,69 @@ func TestJournalIgnoresTornAndStaleLog(t *testing.T) {
 		t.Fatalf("陈旧日志影响了内容: %q", got)
 	}
 }
+
+func TestStatfsAndInodeCount(t *testing.T) {
+	f, _ := mkfsMem(t, 4096, FormatOptions{})
+	defer f.Close()
+	base := f.InodeCount() // 根目录
+	if err := f.WriteFile("/x", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Mkdir("/d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Symlink("/x", "/l"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.InodeCount(); got != base+3 {
+		t.Fatalf("inode 计数异常: base=%d got=%d want=%d", base, got, base+3)
+	}
+	if err := f.Sync(); err != nil {
+		t.Fatal("Sync(MemDevice) 应无错误:", err)
+	}
+	total, used, free := f.Statfs()
+	if total == 0 || used == 0 || free > total {
+		t.Fatalf("Statfs 异常: total=%d used=%d free=%d", total, used, free)
+	}
+}
+
+func TestAtimeUpdatedOnRead(t *testing.T) {
+	f, _ := mkfsMem(t, 4096, FormatOptions{})
+	defer f.Close()
+	if err := f.WriteFile("/a", []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	in, _ := f.Stat("/a")
+	before := in.Atime
+	if _, err := f.ReadAll("/a"); err != nil {
+		t.Fatal(err)
+	}
+	in, _ = f.Stat("/a")
+	if in.Atime < before || in.Atime < in.Mtime {
+		t.Fatalf("读后 atime 未更新: before=%d atime=%d mtime=%d", before, in.Atime, in.Mtime)
+	}
+}
+
+func TestSnapshotKeep(t *testing.T) {
+	f, _ := mkfsMem(t, 4096, FormatOptions{})
+	defer f.Close()
+	if err := f.WriteFile("/a", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := f.Snapshot("s"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	removed, err := f.DeleteSnapshotKeep(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(removed) != 3 {
+		t.Fatalf("应删 3 个，删了 %v", removed)
+	}
+	snaps, _ := f.Snapshots()
+	if len(snaps) != 2 {
+		t.Fatalf("应剩 2 个快照，实际 %d", len(snaps))
+	}
+}

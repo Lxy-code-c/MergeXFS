@@ -318,7 +318,12 @@ func (fs *FS) ReadAtIno(ino uint64, off int64, buf []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return tx.ReadAt(in, off, buf)
+	n, err := tx.ReadAt(in, off, buf)
+	tx.Abort() // 先放读锁，atime 写事务才能拿到写锁，否则自死锁
+	if n > 0 {
+		fs.touchAtime(ino)
+	}
+	return n, err
 }
 
 // WriteAtIno 写文件区间。

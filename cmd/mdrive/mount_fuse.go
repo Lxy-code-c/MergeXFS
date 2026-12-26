@@ -83,6 +83,7 @@ var (
 	_ gofs.NodeReadlinker    = (*drvNode)(nil)
 	_ gofs.NodeLinker        = (*drvNode)(nil)
 	_ gofs.NodeStatfser      = (*drvNode)(nil)
+	_ gofs.NodeAccesser      = (*drvNode)(nil)
 	_ gofs.NodeGetxattrer    = (*drvNode)(nil)
 	_ gofs.NodeSetxattrer    = (*drvNode)(nil)
 	_ gofs.NodeListxattrer   = (*drvNode)(nil)
@@ -151,6 +152,11 @@ func fillAttr(in *fs.Inode, a *fuse.Attr) {
 func (n *drvNode) child(ctx context.Context, in *fs.Inode) *gofs.Inode {
 	ch := &drvNode{vfs: n.vfs, ino: in.Ino}
 	return n.NewInode(ctx, ch, gofs.StableAttr{Mode: modeOf(in), Ino: in.Ino})
+}
+
+// Access 目前不做权限校验（单用户模型），一律放行；接 ACL/owner 校验后在这里拦。
+func (n *drvNode) Access(ctx context.Context, mask uint32) syscall.Errno {
+	return 0
 }
 
 func (n *drvNode) Getattr(ctx context.Context, f gofs.FileHandle, out *fuse.AttrOut) syscall.Errno {
@@ -224,8 +230,27 @@ func (n *drvNode) Readdir(ctx context.Context) (gofs.DirStream, syscall.Errno) {
 	return gofs.NewListDirStream(out), 0
 }
 
+// fileHandle 是一次打开的句柄：挂 Flush/Release/Fsync 生命周期回调。
+type fileHandle struct {
+	vfs *fs.FS
+	ino uint64
+}
+
+func (h *fileHandle) sync() syscall.Errno {
+	if err := h.vfs.Sync(); err != nil {
+		return errno(err)
+	}
+	return 0
+}
+
+func (h *fileHandle) Flush(ctx context.Context) syscall.Errno  { return h.sync() }
+func (h *fileHandle) Release(ctx context.Context) syscall.Errno { return 0 }
+func (h *fileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
+	return h.sync()
+}
+
 func (n *drvNode) Open(ctx context.Context, flags uint32) (gofs.FileHandle, uint32, syscall.Errno) {
-	return nil, fuse.FOPEN_KEEP_CACHE, 0
+	return &fileHandle{vfs: n.vfs, ino: n.ino}, fuse.FOPEN_KEEP_CACHE, 0
 }
 
 func (n *drvNode) Read(ctx context.Context, f gofs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
@@ -312,14 +337,15 @@ func (n *drvNode) Link(ctx context.Context, target gofs.InodeEmbedder, name stri
 }
 
 func (n *drvNode) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
-	total, used, free := n.vfs.Statfs()
+	total, _, free := n.vfs.Statfs()
 	out.Blocks = total
 	out.Bfree = free
 	out.Bavail = free
 	out.Bsize = 4096
 	out.Frsize = 4096
+	// 没有独立 inode 池：用块数当槽位上限，空闲块即可继续建项。
 	out.Files = total
-	out.Ffree = used
+	out.Ffree = free
 	out.NameLen = 255
 	return 0
 }

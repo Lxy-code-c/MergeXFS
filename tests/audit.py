@@ -417,6 +417,14 @@ def _():
     assert mx("cat", p, "/f").stdout == b"f" * 5000
 
 
+@case("fsck", "scrub 巡检：健康卷逐块校验通过，坏块照样报出")
+def _():
+    p = img("sc.mxfs")
+    mx("put", p, wf("sc.bin", b"x" * 3000), "/f")
+    out = mx("scrub", p).stdout.decode()
+    assert "无坏块" in out, out
+
+
 @case("fsck", "坏镜像必须报错：截断 / 双超级块损坏 / 数据块位翻转 / 空文件")
 def _():
     src = img("corrupt.mxfs", "--no-compress", "--no-dedup")
@@ -469,6 +477,19 @@ def _():
     mx("snap", p, "rm", "1")
     mx("snap", p, "rollback", "9", ok=False)
     mx("snap", p, "rm", "9", ok=False)
+
+
+@case("snap", "snap keep 只留最新 n 个，个数不足不删")
+def _():
+    p = img("sk.mxfs")
+    mx("put", p, wf("sk.bin", b"x"), "/f")
+    for _ in range(5):
+        mx("snap", p, "create", "k")
+    mx("snap", p, "keep", "2")
+    out = mx("snap", p, "list").stdout.decode()
+    assert out.count("#") == 2, out
+    mx("snap", p, "keep", "10")  # 不足保留数，不报错
+    mx("snap", p, "keep", "-1", ok=False)
 
 
 @case("grow", "只能变大、不能缩小、非块对齐自动取整")

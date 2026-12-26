@@ -118,6 +118,28 @@ func (fs *FS) DeleteSnapshot(id uint64) error {
 	return tx.Commit()
 }
 
+// DeleteSnapshotKeep 只保留最新 keep 个快照，删除更早的；返回删掉的编号。
+func (fs *FS) DeleteSnapshotKeep(keep int) ([]uint64, error) {
+	if keep < 0 {
+		return nil, ErrInvalid
+	}
+	snaps, err := fs.Snapshots()
+	if err != nil {
+		return nil, err
+	}
+	var removed []uint64
+	if len(snaps) <= keep {
+		return removed, nil
+	}
+	for _, s := range snaps[:len(snaps)-keep] {
+		if err := fs.DeleteSnapshot(s.ID); err != nil {
+			return removed, err
+		}
+		removed = append(removed, s.ID)
+	}
+	return removed, nil
+}
+
 // Rollback 回滚到指定快照。
 func (fs *FS) Rollback(id uint64) error {
 	tx := fs.Begin()

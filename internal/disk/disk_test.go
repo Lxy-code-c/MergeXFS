@@ -50,3 +50,20 @@ func TestKDFDeterministic(t *testing.T) {
 		t.Fatal("KDF 不正确")
 	}
 }
+
+func TestOpenFileExclusiveLock(t *testing.T) {
+	p := t.TempDir() + "/lock.mxfs"
+	if err := CreateFile(p, 16); err != nil {
+		t.Fatal(err)
+	}
+	d1, err := OpenFile(p, nil, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d1.Close()
+	if _, err := OpenFile(p, nil, 16); err == nil {
+		t.Fatal("第二个进程应被独占锁挡住，却打开成功了")
+	} else {
+		t.Log("第二个进程被锁挡住:", err)
+	}
+}

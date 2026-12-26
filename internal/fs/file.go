@@ -511,21 +511,24 @@ const readAllCap = 1 << 30
 // ReadAll 读取整个文件。
 func (fs *FS) ReadAll(path string) ([]byte, error) {
 	tx := fs.BeginRead()
-	defer tx.Abort()
 	in, err := tx.resolve(path)
 	if err != nil {
+		tx.Abort()
 		return nil, err
 	}
 	if in.IsDir() {
+		tx.Abort()
 		return nil, ErrIsDir
 	}
 	if in.IsSymlink() {
+		tx.Abort()
 		return nil, ErrIsSymlink
 	}
 	// 不按 in.Size 一次性预分配：坏镜像里 inode 的 Size 可以被改成几个 GiB，
 	// 先 make 就直接 OOM 了，读 extent 时再报错已经太晚。改成按 chunk 流式攒，
 	// 攒到上限就拒绝——真实内容多少就读多少，不跟着假的 Size 走。
 	if in.Size > readAllCap {
+		tx.Abort()
 		return nil, ErrTooBig
 	}
 	var buf bytes.Buffer
@@ -543,13 +546,40 @@ func (fs *FS) ReadAll(path string) ([]byte, error) {
 			off += int64(m)
 		}
 		if rerr != nil && rerr != io.EOF {
+			tx.Abort()
 			return nil, rerr
 		}
 		if m == 0 {
 			break
 		}
 	}
+	tx.Abort() // 先放读锁，atime 写事务才能拿写锁
+	fs.touchAtime(in.Ino)
 	return buf.Bytes(), nil
+}
+
+// touchAtime 按 relatime 规则更新访问时间：只读卷不写；Atime 为零或早于 Mtime 才落盘，
+// 避免每次读都开写事务。
+func (fs *FS) touchAtime(ino uint64) {
+	if fs.ro {
+		return
+	}
+	tx := fs.Begin()
+	defer func() {
+		if !tx.done {
+			tx.Abort()
+		}
+	}()
+	in, err := tx.getInode(ino)
+	if err != nil {
+		return
+	}
+	if in.Atime != 0 && in.Atime >= in.Mtime {
+		return
+	}
+	in.Atime = now()
+	_ = tx.putInode(in)
+	_ = tx.Commit()
 }
 
 // WriteFile 覆盖写整个文件（一次事务、一次提交）。

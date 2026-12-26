@@ -45,7 +45,8 @@ const usage = `MergeDrive (mdrive) — 跨系统统一文件系统
   mdrive df   <镜像>
   mdrive fsck <镜像> [--repair]
   mdrive gc   <镜像>
-  mdrive snap <镜像> create <名称> | list | rm <id> | rollback <id>
+  mdrive scrub <镜像>                      # 只读巡检：逐块核对校验和，列出坏块
+  mdrive snap <镜像> create <名称> | list | rm <id> | keep <n> | rollback <id>
   mdrive find <镜像> <名字或通配> [-i] [-type f|d] [--max 200]   # 卷里按名字找
   mdrive diff <镜像> <快照 id> [-q]        # 快照和现在比：新增/删除/修改
   mdrive usage <镜像> [路径]               # 统计目录/文件占用与文件数
@@ -148,6 +149,8 @@ func main() {
 		} else {
 			err = withFS(args, cmdFsck)
 		}
+	case "scrub":
+		err = withFS(args, cmdScrub)
 	case "gc":
 		err = withFS(args, cmdGc)
 	case "snap":
@@ -1177,6 +1180,37 @@ func cmdFsck(f *fs.FS, args []string) error {
 	return fmt.Errorf("体检发现 %d 个问题", len(rep.Errors))
 }
 
+// cmdScrub 后台巡检：只读遍历全部已引用数据块做校验和核对，不做破坏性修复；
+// 发现坏块就列出来（双副本场景读取时已自动自愈），有错误返回非零。
+func cmdScrub(f *fs.FS, args []string) error {
+	rep, err := f.Fsck(false)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("MergeDrive 巡检报告 (gen %d)\n", rep.Gen)
+	fmt.Printf("  已校验: inode %d，extent %d，数据块 %d，扩展属性块 %d，快照 %d\n",
+		rep.Inodes, rep.Extents, rep.DataBlocks, rep.XattrChunks, rep.Snapshots)
+	if rep.MetaMirrors > 0 {
+		fmt.Printf("  树节点镜像: %d 组\n", rep.MetaMirrors)
+	}
+	for _, n := range rep.Notes {
+		fmt.Printf("  注意: %s\n", n)
+	}
+	if rep.OK() {
+		fmt.Printf("  结果: 全部块校验通过，无坏块\n")
+		return nil
+	}
+	fmt.Printf("  发现 %d 个问题:\n", len(rep.Errors))
+	for i, e := range rep.Errors {
+		if i >= 50 {
+			fmt.Printf("    ... 其余 %d 项省略\n", len(rep.Errors)-50)
+			break
+		}
+		fmt.Printf("    - %s\n", e)
+	}
+	return fmt.Errorf("巡检发现 %d 个问题", len(rep.Errors))
+}
+
 func cmdGc(f *fs.FS, args []string) error {
 	_, usedBefore, _ := f.Statfs()
 	freed, err := f.GC()
@@ -1234,6 +1268,24 @@ func cmdSnap(f *fs.FS, args []string) error {
 		}
 		id, _ := strconv.ParseUint(args[1], 10, 64)
 		return f.DeleteSnapshot(id)
+	case "keep":
+		if len(args) < 2 {
+			return fmt.Errorf("用法: mdrive snap keep <n>（只保留最新 n 个快照）")
+		}
+		n, err := strconv.Atoi(args[1])
+		if err != nil || n < 0 {
+			return fmt.Errorf("快照个数必须是非负整数")
+		}
+		removed, err := f.DeleteSnapshotKeep(n)
+		if err != nil {
+			return err
+		}
+		if len(removed) == 0 {
+			fmt.Println("快照数量未超过保留数，无需删除")
+		} else {
+			fmt.Printf("已删除旧快照 %v，保留最新 %d 个\n", removed, n)
+		}
+		return nil
 	case "rollback":
 		if len(args) < 2 {
 			return fmt.Errorf("用法: mdrive snap rollback <id>")
