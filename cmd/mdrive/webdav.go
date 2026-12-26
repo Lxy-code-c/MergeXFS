@@ -393,7 +393,7 @@ func (s *davServer) propfind(w http.ResponseWriter, r *http.Request, p string) {
 	if depth == "" {
 		depth = "1"
 	}
-	in, err := s.vfs.Stat(p)
+	resolved, in, err := s.followSymlink(p)
 	if err != nil {
 		s.fail(w, err, "读取 "+p)
 		return
@@ -443,7 +443,7 @@ func (s *davServer) propfind(w http.ResponseWriter, r *http.Request, p string) {
 				}
 			}
 		}
-		walk(p, strings.TrimSuffix(href, "/"), 0)
+		walk(resolved, strings.TrimSuffix(href, "/"), 0)
 	}
 	b.WriteString("</D:multistatus>")
 	w.Header().Set("Content-Type", `application/xml; charset="utf-8"`)
@@ -488,25 +488,7 @@ func urlEscape(name string) string {
 
 // followSymlink 解开符号链接（最多 8 跳，防环）。目标不存在时报 404 而不是 500。
 func (s *davServer) followSymlink(p string) (string, *fs.Inode, error) {
-	cur := p
-	for i := 0; i < 8; i++ {
-		in, err := s.vfs.Stat(cur)
-		if err != nil {
-			return cur, nil, err
-		}
-		if in.Type() != fs.TypeSymlink {
-			return cur, in, nil
-		}
-		t, err := s.vfs.Readlink(cur)
-		if err != nil {
-			return cur, nil, err
-		}
-		if !strings.HasPrefix(t, "/") {
-			t = path.Join(path.Dir(cur), t)
-		}
-		cur = t
-	}
-	return cur, nil, fmt.Errorf("符号链接跳转次数过多: %s", p)
+	return s.vfs.Follow(p)
 }
 
 func (s *davServer) get(w http.ResponseWriter, r *http.Request, p string) {

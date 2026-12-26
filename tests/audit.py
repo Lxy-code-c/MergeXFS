@@ -320,6 +320,21 @@ def _():
     mx("cat", p, "/dangling", ok=False)
 
 
+@case("meta", "目录软链可被 ls 跟随；软链环明确报循环")
+def _():
+    p = img("ld.mxfs")
+    mx("mkdir", p, "/dir", "-p")
+    mx("put", p, wf("ld.bin", b"x"), "/dir/inside")
+    mx("symlink", p, "/dir", "/sdir")
+    out = mx("ls", p, "/sdir").stdout.decode()
+    assert "inside" in out, out
+    mx("symlink", p, "/cyc2", "/cyc1")
+    mx("symlink", p, "/cyc1", "/cyc2")
+    q = mx("ls", p, "/cyc1", ok=False)
+    assert err_has(q, "循环"), q.stderr.decode()
+    mx("fsck", p)
+
+
 @case("meta", "大扩展属性（资源分支）能存能读，多个大属性都走外置")
 def _():
     p = img("xb.mxfs")

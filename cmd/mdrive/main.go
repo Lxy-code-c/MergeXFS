@@ -9,7 +9,6 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -587,6 +586,15 @@ func cmdLs(f *fs.FS, args []string) error {
 	if len(rest) > 0 {
 		path = rest[0]
 	}
+	// 跟随指向目录的符号链接（最多 8 跳，环报错）
+	resolved, in, err := f.Follow(path)
+	if err != nil {
+		return err
+	}
+	if !in.IsDir() {
+		return fmt.Errorf("%w: %s", fs.ErrNotDir, path)
+	}
+	path = resolved
 	ents, err := f.List(path)
 	if err != nil {
 		return err
@@ -704,26 +712,7 @@ func cmdCat(f *fs.FS, args []string) error {
 	if len(rest) < 1 {
 		return fmt.Errorf("用法: mdrive cat <镜像> <路径> [--limit 10M] [--force]")
 	}
-	p := rest[0]
-	// 像 cat 一样跟随符号链接（最多 8 跳，防止环）
-	for i := 0; i < 8; i++ {
-		in, err := f.Stat(p)
-		if err != nil {
-			return err
-		}
-		if !in.IsSymlink() {
-			break
-		}
-		t, err := f.Readlink(p)
-		if err != nil {
-			return err
-		}
-		if !strings.HasPrefix(t, "/") {
-			t = path.Join(path.Dir(p), t)
-		}
-		p = t
-	}
-	in, err := f.Stat(p)
+	p, in, err := f.Follow(rest[0])
 	if err != nil {
 		return err
 	}

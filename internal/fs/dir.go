@@ -10,13 +10,22 @@ import (
 )
 
 // resolve 解析路径，支持 "." 与 ".."（用目录栈维护）。
-func (tx *Txn) resolve(path string) (*Inode, error) {
+// 路径中间的目录软链会被跟随；最后一段若是软链则原样返回，
+// 让 stat/Readlink 能看到链接本身。
+func (tx *Txn) resolve(p string) (*Inode, error) {
 	stack := []uint64{1}
-	for _, seg := range splitPath(path) {
+	cur := "/"
+	hops := 0
+	segs := splitPath(p)
+	i := 0
+	for i < len(segs) {
+		seg := segs[i]
 		if seg == ".." {
 			if len(stack) > 1 {
 				stack = stack[:len(stack)-1]
 			}
+			cur = path.Dir(strings.TrimSuffix(cur, "/"))
+			i++
 			continue
 		}
 		dir := stack[len(stack)-1]
@@ -25,13 +34,36 @@ func (tx *Txn) resolve(path string) (*Inode, error) {
 			return nil, err
 		}
 		if !din.IsDir() {
-			return nil, fmt.Errorf("%w: %s", ErrNotDir, path)
+			return nil, fmt.Errorf("%w: %s", ErrNotDir, p)
 		}
 		child, err := tx.lookup(dir, seg)
 		if err != nil {
 			return nil, err
 		}
+		// 仅跟随中间段的软链；最后一段保留链接本体。
+		if child.IsSymlink() && i < len(segs)-1 {
+			hops++
+			if hops > maxSymlinkHops {
+				return nil, ErrSymlinkCycle
+			}
+			v, ok, err := tx.fs.tree.Get(btreeSymlinkKey(child.Ino))
+			if err != nil || !ok {
+				return nil, ErrCorrupt
+			}
+			t := string(v)
+			if !path.IsAbs(t) {
+				t = path.Join(cur, t)
+			}
+			t = path.Clean(t)
+			segs = append(splitPath(t), segs[i+1:]...)
+			stack = []uint64{1}
+			cur = "/"
+			i = 0
+			continue
+		}
 		stack = append(stack, child.Ino)
+		cur = path.Clean(path.Join(cur, seg))
+		i++
 	}
 	return tx.getInode(stack[len(stack)-1])
 }
